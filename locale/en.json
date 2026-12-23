@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Xiaoxing gateway",
+    "description": "Manage the current local DeepSeek Harness instance, Xiaoxing suite plugins, diagnostics, and unified native slash-command registrations contributed by business plugins. Open Settings -> Xiaoxing gateway to inspect instance status, commands, and diagnostics. Host DSH version changes stay in the standalone deploy script; no reverse proxy or background daemon is included in V1."
+  }
+}

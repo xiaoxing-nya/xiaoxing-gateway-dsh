@@ -1,0 +1,63 @@
+{
+  "name": "@xiaoxing/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local suite management, diagnostics, and native slash-command coordination for XiaoxingBot plugins in DeepSeek Harness.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "gateway",
+    "commands",
+    "suite-manager",
+    "xiaoxing"
+  ],
+  "author": {
+    "name": "xiaoxing-nya",
+    "email": "xiaoxing_bot@luoli.my"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./commands": "./lib/commands/protocol.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "deploy",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "docs",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check client.js && node scripts/check-package.mjs",
+    "test": "node tests/run.mjs"
+  }
+}
