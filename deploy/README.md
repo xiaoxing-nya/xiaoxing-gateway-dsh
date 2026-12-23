@@ -4,15 +4,20 @@
 
 ## 快速开始
 
+- **免克隆远程引导（空机器推荐）**：
+  - Linux / macOS：`curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh -s -- setup --mode web --start`
+  - Windows：`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1))) setup --mode web --start`
 - **Windows（PowerShell）**：
   ```powershell
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\xiaoxing.ps1 --help
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\xiaoxing.ps1 setup --mode web --dry-run
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\xiaoxing.ps1 init
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\xiaoxing.ps1 discover
   ```
 - **Linux / macOS（Shell）**：
   ```sh
   sh ./xiaoxing.sh --help
+  sh ./xiaoxing.sh setup --mode web --dry-run
   sh ./xiaoxing.sh init
   sh ./xiaoxing.sh discover
   ```

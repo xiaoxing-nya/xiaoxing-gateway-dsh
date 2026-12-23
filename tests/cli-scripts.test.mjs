@@ -128,6 +128,55 @@ test('deploy/xiaoxing.ps1 and deploy/xiaoxing.sh are self-contained and syntax v
   }
 })
 
+test('install.sh and install.ps1 remote bootstrappers use LF, pass syntax check, and CLI setup --dry-run works', async () => {
+  const installSh = join(ROOT, 'install.sh')
+  const installPs1 = join(ROOT, 'install.ps1')
+  const shText = await readFile(installSh, 'utf8')
+  const ps1Text = await readFile(installPs1, 'utf8')
+
+  assert.doesNotMatch(shText, /\r/u, 'install.sh must use LF endings')
+  assert.doesNotMatch(ps1Text, /\r/u, 'install.ps1 must use LF endings')
+  assert.match(shText, /xiaoxing-nya\/xiaoxing-gateway-dsh/)
+  assert.match(ps1Text, /xiaoxing-nya\/xiaoxing-gateway-dsh/)
+  assert.match(shText, /XIAOXING_ARCHIVE_URL/)
+  assert.match(ps1Text, /XIAOXING_ARCHIVE_URL/)
+
+  if (process.platform === 'win32') {
+    // Parse install.ps1 via PowerShell AST parser (no execution, zero network)
+    const parseCmd = `$errors = $null; [System.Management.Automation.Language.Parser]::ParseFile('${installPs1.replace(/'/gu, "''")}', [ref]$null, [ref]$errors) | Out-Null; if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }`
+    const res = spawnSync('pwsh', ['-NoProfile', '-Command', parseCmd], { stdio: 'inherit', timeout: 10_000 })
+    assert.equal(res.error, undefined)
+    assert.equal(res.status, 0)
+  } else {
+    const res = spawnSync('sh', ['-n', installSh], { stdio: 'inherit', timeout: 10_000 })
+    assert.equal(res.error, undefined)
+    assert.equal(res.status, 0)
+  }
+
+  const parsedSetup = parseCliArgs(['setup', '--mode', 'web', '--version', '0.3.0-rc.4', '--gateway-spec', '/tmp/gw.tgz', '--start', '--dry-run', '--json'])
+  assert.deepEqual(parsedSetup.positionals, ['setup'])
+  assert.equal(parsedSetup.flags.mode, 'web')
+  assert.equal(parsedSetup.flags.version, '0.3.0-rc.4')
+  assert.equal(parsedSetup.flags.gatewaySpec, '/tmp/gw.tgz')
+  assert.equal(parsedSetup.flags.start, true)
+  assert.equal(parsedSetup.flags.dryRun, true)
+
+  const dir = await mkdtemp(join(tmpdir(), 'xxgw-cli-setup-'))
+  try {
+    const manager = new GatewayManager({
+      stateDir: join(dir, 'state'),
+      platformAdapter: createPlatformAdapter({ platform: 'linux', arch: 'x64' }),
+    })
+    const res = await runCliCommand(['setup', '--mode', 'web', '--dsh-home', join(dir, 'dsh-home'), '--dry-run', '--json'], { manager })
+    assert.equal(res.exitCode, 0)
+    assert.equal(res.data.ok, true)
+    assert.equal(res.data.dryRun, true)
+    assert.equal(res.data.plannedInstance.id, 'web-main')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 let passed = 0
 for (const { name, fn } of tests) {
   try {

@@ -158,9 +158,29 @@ export async function computeFileSha256(filePath) {
 }
 
 /**
- * Verify a local artifact against an expected SHA-256 digest (and optional byte length).
+ * Compute streaming SHA-512 base64 digest of a file on disk (electron-builder feed format).
  * @param {string} filePath
- * @param {{ sha256?: string, bytes?: number }} expected
+ * @returns {Promise<{ sha512: string, bytes: number }>}
+ */
+export async function computeFileSha512Base64(filePath) {
+  const info = await stat(filePath)
+  const hash = createHash('sha512')
+  await new Promise((resolvePromise, rejectPromise) => {
+    const stream = createReadStream(filePath)
+    stream.on('data', chunk => hash.update(chunk))
+    stream.on('error', rejectPromise)
+    stream.on('end', resolvePromise)
+  })
+  return {
+    sha512: hash.digest('base64'),
+    bytes: info.size,
+  }
+}
+
+/**
+ * Verify a local artifact against an expected SHA-256 (hex), SHA-512 (base64), and/or byte length.
+ * @param {string} filePath
+ * @param {{ sha256?: string, sha512?: string, bytes?: number }} expected
  */
 export async function verifyArtifactChecksum(filePath, expected = {}) {
   if (!(await pathExists(filePath))) {
@@ -183,6 +203,21 @@ export async function verifyArtifactChecksum(filePath, expected = {}) {
       }
     }
   }
+  let actualSha512 = null
+  if (typeof expected.sha512 === 'string' && expected.sha512.trim()) {
+    const computed512 = await computeFileSha512Base64(filePath)
+    actualSha512 = computed512.sha512
+    const want512 = expected.sha512.trim()
+    if (actualSha512 !== want512) {
+      return {
+        ok: false,
+        code: 'SHA512_MISMATCH',
+        message: `SHA-512 mismatch for ${basename(filePath)}: expected ${want512}, got ${actualSha512}`,
+        actual: { ...actual, sha512: actualSha512 },
+        expected: want512,
+      }
+    }
+  }
   if (Number.isInteger(expected.bytes) && expected.bytes >= 0 && actual.bytes !== expected.bytes) {
     return {
       ok: false,
@@ -194,8 +229,152 @@ export async function verifyArtifactChecksum(filePath, expected = {}) {
   return {
     ok: true,
     verifiedSha256: Boolean(expected.sha256),
+    verifiedSha512: Boolean(expected.sha512),
     sha256: actual.sha256,
+    ...(actualSha512 ? { sha512: actualSha512 } : {}),
     bytes: actual.bytes,
+  }
+}
+
+/**
+ * Parse electron-builder release feed YAML (e.g. `stable.yml`) including folded
+ * multiline scalars (`>-`, `>`, `|-`, `|`) without external dependencies.
+ * @param {string} yamlText
+ * @param {string} [baseFeedUrl]
+ */
+export function parseDesktopFeedYaml(yamlText, baseFeedUrl = '') {
+  if (typeof yamlText !== 'string' || !yamlText.trim()) {
+    const err = new Error('Desktop release feed YAML is empty')
+    err.code = 'INVALID_FEED'
+    throw err
+  }
+  const lines = yamlText.replace(/\r\n/gu, '\n').split('\n')
+  const fields = {}
+  let firstFileSize = null
+  let firstFileUrl = null
+  let firstFileSha512 = null
+
+  const unquote = val => {
+    const trimmed = val.trim()
+    if ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+      return trimmed.slice(1, -1)
+    }
+    return trimmed
+  }
+
+  const readScalar = (startIdx, inlineValue, baseIndent) => {
+    const v = inlineValue.trim()
+    if (v === '>-' || v === '>' || v === '|-' || v === '|') {
+      const parts = []
+      let idx = startIdx + 1
+      while (idx < lines.length) {
+        const line = lines[idx]
+        if (line.trim() === '') {
+          idx += 1
+          continue
+        }
+        const indent = line.length - line.trimStart().length
+        if (indent <= baseIndent) break
+        parts.push(line.trim())
+        idx += 1
+      }
+      return { value: parts.join(''), nextIndex: idx - 1 }
+    }
+    return { value: unquote(v), nextIndex: startIdx }
+  }
+
+  let inFiles = false
+  let fileItemCount = 0
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (!line.trim() || line.trim().startsWith('#')) continue
+    const indent = line.length - line.trimStart().length
+    if (indent === 0) {
+      inFiles = false
+      const colon = line.indexOf(':')
+      if (colon < 0) continue
+      const key = line.slice(0, colon).trim()
+      const rest = line.slice(colon + 1)
+      if (key === 'files') {
+        inFiles = true
+        fileItemCount = 0
+        continue
+      }
+      const res = readScalar(i, rest, indent)
+      fields[key] = res.value
+      i = res.nextIndex
+      continue
+    }
+    if (inFiles) {
+      const trimmed = line.trim()
+      if (trimmed === '-') {
+        fileItemCount += 1
+        continue
+      }
+      const seqMatch = /^(\s*-\s+)/u.exec(line)
+      if (seqMatch) {
+        fileItemCount += 1
+      }
+      const keyIndent = seqMatch ? seqMatch[1].length : indent
+      const cleaned = seqMatch ? line.slice(seqMatch[1].length).trim() : trimmed
+      const colon = cleaned.indexOf(':')
+      if (colon < 0) continue
+      const key = cleaned.slice(0, colon).trim()
+      const rest = cleaned.slice(colon + 1)
+      const res = readScalar(i, rest, keyIndent)
+      if (fileItemCount === 1) {
+        if (key === 'url' && firstFileUrl === null) firstFileUrl = res.value
+        if (key === 'sha512' && firstFileSha512 === null) firstFileSha512 = res.value
+        if (key === 'size' && firstFileSize === null && /^\d+$/u.test(res.value)) firstFileSize = Number(res.value)
+      }
+      i = res.nextIndex
+    }
+  }
+
+  const version = typeof fields.version === 'string' && fields.version.trim() ? fields.version.trim() : null
+  const rawPath = firstFileUrl || fields.path || null
+  const sha512 = firstFileSha512 || fields.sha512 || null
+  if (!version || !rawPath) {
+    const err = new Error('Desktop release feed YAML missing required version or installer path')
+    err.code = 'INVALID_FEED'
+    throw err
+  }
+  const downloadUrl = /^https?:\/\//iu.test(rawPath)
+    ? rawPath
+    : (baseFeedUrl ? new URL(rawPath, baseFeedUrl.endsWith('/') ? baseFeedUrl : `${baseFeedUrl}/`).href : rawPath)
+
+  return {
+    version,
+    downloadUrl,
+    sha512,
+    size: firstFileSize,
+    releaseDate: fields.releaseDate ?? null,
+  }
+}
+
+/**
+ * Fetch and parse the official electron-builder Desktop feed manifest (e.g. `stable.yml`).
+ * @param {string} feedUrl
+ * @param {{ channel?: string, fetchImpl?: typeof fetch }} [options]
+ */
+export async function fetchDesktopFeedRelease(feedUrl, { channel = 'stable', fetchImpl = globalThis.fetch } = {}) {
+  if (typeof feedUrl !== 'string' || !feedUrl.trim()) {
+    const err = new Error('No verified Desktop feed URL is available for this platform')
+    err.code = 'UNSUPPORTED_PLATFORM'
+    throw err
+  }
+  const base = feedUrl.endsWith('/') ? feedUrl : `${feedUrl}/`
+  const feedFileUrl = `${base}${channel}.yml`
+  const res = await fetchImpl(feedFileUrl)
+  if (!res.ok) {
+    const err = new Error(`Failed to fetch Desktop release feed ${feedFileUrl} (HTTP ${res.status})`)
+    err.code = 'FEED_FETCH_FAILED'
+    throw err
+  }
+  const text = await res.text()
+  return {
+    ...parseDesktopFeedYaml(text, base),
+    feedFileUrl,
   }
 }
 

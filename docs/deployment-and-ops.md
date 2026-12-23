@@ -22,10 +22,11 @@
 
 ## 2. 独立部署脚本入口
 
-`deploy/` 目录无外部依赖，可整体拷贝独立分发；在 DSH 未安装、宿主无法启动、或 `@xiaoxing/gateway` 未加载时均可运行：
+`deploy/` 目录无外部依赖，可整体拷贝独立分发；仓库根目录同时提供免 `git clone` 的单文件远程引导脚本 [install.sh](../install.sh) 与 [install.ps1](../install.ps1)（自动拉取并原子解压 `deploy/` 到 `~/.dsh/xiaoxing/cli`，支持 `XIAOXING_ARCHIVE_URL` 指向镜像或本地离线包）。在 DSH 未安装、宿主无法启动、或 `@xiaoxing/gateway` 未加载时均可运行：
 
 - **Windows**：`pwsh -File deploy/xiaoxing.ps1 <子命令> [选项]`
 - **Linux / macOS**：`sh deploy/xiaoxing.sh <子命令> [选项]`
+- **从 0 一键部署**：`setup --mode web [--version <ver>] [--gateway-spec <spec>] [--start] [--dry-run]` 自动完成 `init` → 安装 DSH Web CLI（或 Windows x64 已核实官方 `stable.yml` Desktop 安装包）→ 注册回环实例 → 调官方 `dsh plugin add` 装入 `@xiaoxing/gateway` → 可选启动。
 
 运行时解析顺序：`$env:XIAOXING_NODE` / `XIAOXING_NODE` → 系统 `PATH` 中的 `node` → Desktop 内置可执行文件（仅兜底并配合 `ELECTRON_RUN_AS_NODE=1`）。缺失运行时会退出 `127` 并打印明确引导，不静默失败。
 

@@ -14,7 +14,7 @@ import { isProtectedUserDataPath, snapshotScopedFiles } from '../deploy/core/fs-
 import { GatewayManager } from '../deploy/core/manager.mjs'
 import { createPlatformAdapter, renderAutostartDefinition } from '../deploy/core/platform.mjs'
 import { evaluateInstanceStatus, verifyProcessOwnership } from '../deploy/core/process-probe.mjs'
-import { checkDshCompatibility, verifyArtifactChecksum } from '../deploy/core/release.mjs'
+import { checkDshCompatibility, parseDesktopFeedYaml, verifyArtifactChecksum } from '../deploy/core/release.mjs'
 import { executeOneShotTask } from '../deploy/core/runner.mjs'
 import { detectInterruptedTransactions, recoverInterruptedTransaction, runTransaction } from '../deploy/core/transactions.mjs'
 
@@ -434,6 +434,109 @@ test('diagnostics, CLI-only host repair barrier for frontend, Xiaoxing plugin bo
     const after = await mgrHealthy.getTask(queued.taskId)
     assert.equal(after.task.status, 'succeeded')
     assert.ok(after.task.finishedAt)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Desktop stable.yml YAML parser, SHA-512 base64 checksum, real DSH upgrade rollback, and one-command bootstrapSetup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xxgw-setup-'))
+  try {
+    // 1. Parse real electron-builder folded multiline stable.yml format
+    const sampleYaml = [
+      'version: 0.3.0-rc.5',
+      'files:',
+      '  - url: >-',
+      '      https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.5-win-x64.exe',
+      '    sha512: >-',
+      '      4yCg1u5eZXULCDoK/B628OdpjNvcCWxz1aKSPz2rjsPCGxCPwSFj8DII0vpZb49oniVvpO3u+Embvk47gbeiXA==',
+      '    size: 312752944',
+      'path: >-',
+      '  https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.5-win-x64.exe',
+      'sha512: >-',
+      '  4yCg1u5eZXULCDoK/B628OdpjNvcCWxz1aKSPz2rjsPCGxCPwSFj8DII0vpZb49oniVvpO3u+Embvk47gbeiXA==',
+      "releaseDate: '2026-12-23T08:50:19.803Z'",
+    ].join('\n')
+    const parsed = parseDesktopFeedYaml(sampleYaml, 'https://download.deepseek.com/dsh-desk/feeds/win-x64/')
+    assert.equal(parsed.version, '0.3.0-rc.5')
+    assert.equal(parsed.downloadUrl, 'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.5-win-x64.exe')
+    assert.equal(parsed.sha512, '4yCg1u5eZXULCDoK/B628OdpjNvcCWxz1aKSPz2rjsPCGxCPwSFj8DII0vpZb49oniVvpO3u+Embvk47gbeiXA==')
+    assert.equal(parsed.size, 312752944)
+
+    // 2. Verify streaming SHA-512 base64 checksum (match & mismatch)
+    const blob = join(dir, 'installer.bin')
+    await writeFile(blob, 'fake-installer-payload')
+    const want512 = createHash('sha512').update('fake-installer-payload').digest('base64')
+    const ok512 = await verifyArtifactChecksum(blob, { sha512: want512, bytes: 22 })
+    assert.equal(ok512.ok, true)
+    assert.equal(ok512.verifiedSha512, true)
+    const bad512 = await verifyArtifactChecksum(blob, { sha512: 'AAAA' })
+    assert.equal(bad512.ok, false)
+    assert.equal(bad512.code, 'SHA512_MISMATCH')
+
+    // 3. One-command bootstrapSetup: dry-run, real web install, idempotent re-run, and upgrade rollback
+    const stateDir = join(dir, 'state')
+    const dshHome = join(dir, 'dsh-home')
+    const installCalls = []
+    const pluginCalls = []
+    const platform = createPlatformAdapter({
+      platform: 'linux',
+      arch: 'x64',
+      async detectExistingInstallations() { return [] },
+      async checkExecutableExists() { return true },
+      async installDshWeb({ installDir, version, dryRun }) {
+        installCalls.push({ installDir, version, dryRun })
+        const exe = join(installDir, 'node_modules', '.bin', 'dsh')
+        if (dryRun) return { ok: true, dryRun: true, installDir, executablePath: exe, cliPath: exe, version }
+        return { ok: true, installDir, executablePath: exe, cliPath: exe, version: version === 'latest' ? '0.3.0-rc.4' : version }
+      },
+      async runDshPluginCli(instl, prof, args, { dryRun } = {}) {
+        pluginCalls.push({ args, dryRun })
+        return { ok: true, exitCode: 0, args }
+      },
+    })
+    const mgr = new GatewayManager({ stateDir, platformAdapter: platform })
+
+    const drySetup = await mgr.bootstrapSetup({ mode: 'web', dshHome, dryRun: true })
+    assert.equal(drySetup.ok, true)
+    assert.equal(drySetup.dryRun, true)
+    assert.equal(await mgr.store.isInitialized(), false, 'dry-run setup must not write state store')
+
+    const liveSetup = await mgr.bootstrapSetup({
+      mode: 'web',
+      dshHome,
+      version: '0.3.0-rc.4',
+      gatewaySpec: '/tmp/xiaoxing-gateway.tgz',
+    })
+    assert.equal(liveSetup.ok, true)
+    assert.equal(liveSetup.instance.id, 'web-main')
+    assert.equal(liveSetup.installation.version, '0.3.0-rc.4')
+    assert.equal(pluginCalls.length, 1)
+    assert.deepEqual(pluginCalls[0].args, ['add', '/tmp/xiaoxing-gateway.tgz'])
+
+    // Re-running setup updates idempotently without duplicate instance errors
+    const rerun = await mgr.bootstrapSetup({ mode: 'web', dshHome, skipGateway: true })
+    assert.equal(rerun.ok, true)
+    assert.equal(rerun.steps.find(s => s.step === 'register_instance').updatedExisting, true)
+
+    // Real DSH upgrade triggers platform.installDshWeb and rolls back cleanly when verifyHook fails
+    const failedUpgrade = await mgr.applyDshVersionOperation({
+      operation: 'upgrade',
+      instanceId: 'web-main',
+      targetVersion: '0.3.0-rc.9',
+      verifyHook: async () => ({ ok: false, message: 'smoke check failed' }),
+    })
+    assert.equal(failedUpgrade.ok, false)
+    assert.equal(failedUpgrade.transaction.status, 'rolled_back')
+    // Last installDshWeb call restored previous healthy version 0.3.0-rc.4!
+    assert.equal(installCalls.at(-1).version, '0.3.0-rc.4')
+    const afterRollback = await mgr.resolveTargetInstance('web-main', { requireExplicitWhenMultiple: false })
+    assert.equal(afterRollback.installation.version, '0.3.0-rc.4')
+
+    // Unverified Linux Desktop setup is honestly rejected without --manifest
+    const unsupportedDesktop = await mgr.bootstrapSetup({ mode: 'desktop', dshHome, dryRun: true })
+    assert.equal(unsupportedDesktop.ok, false)
+    assert.equal(unsupportedDesktop.code, 'UNSUPPORTED_PLATFORM')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

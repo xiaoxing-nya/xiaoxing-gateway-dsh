@@ -65,6 +65,8 @@ for (const dep of ['@deepseek-ai/dsh-client-ui-settings', '@deepseek-ai/dsh-clie
 const requiredFiles = [
   'index.js',
   'client.js',
+  'install.sh',
+  'install.ps1',
   'cordis.patch.yml',
   'icon.svg',
   'README.md',
@@ -87,7 +89,7 @@ for (const f of requiredFiles) {
 for (const d of ['lib', 'lib/commands', 'lib/host', 'deploy', 'deploy/core', 'docs', 'locale', 'tests', 'scripts']) {
   expect(await isDir(d), `missing required directory: ${d}`)
 }
-for (const entry of ['index.js', 'client.js', 'lib', 'deploy', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'docs', 'LICENSE']) {
+for (const entry of ['index.js', 'client.js', 'install.sh', 'install.ps1', 'lib', 'deploy', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'docs', 'LICENSE']) {
   expect(Array.isArray(manifest.files) && manifest.files.includes(entry), `package.json files must include ${entry}`)
 }
 for (const [exp, target] of Object.entries(manifest.exports ?? {})) {

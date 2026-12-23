@@ -38,6 +38,8 @@ Global Options:
   -h, --help            Show this help
 
 Commands:
+  setup [--mode web|desktop] [--version <ver>] [--gateway-spec <spec>] [--start]
+                                            One-command setup from zero (install DSH + register + @xiaoxing/gateway)
   init                                      Initialize standalone manager state store
   discover                                  Discover existing DSH Desktop/Web installations (read-only)
   instance list                             List registered instances
@@ -98,6 +100,10 @@ export function parseCliArgs(argv) {
     limit: undefined,
     id: undefined,
     source: undefined,
+    gatewaySpec: undefined,
+    skipGateway: false,
+    start: false,
+    registry: undefined,
   }
 
   const valueFlags = new Map([
@@ -122,6 +128,8 @@ export function parseCliArgs(argv) {
     ['--limit', 'limit'],
     ['--id', 'id'],
     ['--source', 'source'],
+    ['--gateway-spec', 'gatewaySpec'],
+    ['--registry', 'registry'],
   ])
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -131,6 +139,8 @@ export function parseCliArgs(argv) {
     else if (token === '--yes' || token === '-y') flags.yes = true
     else if (token === '--help' || token === '-h') flags.help = true
     else if (token === '--full') flags.full = true
+    else if (token === '--skip-gateway') flags.skipGateway = true
+    else if (token === '--start') flags.start = true
     else if (valueFlags.has(token)) {
       const key = valueFlags.get(token)
       const next = argv[i + 1]
@@ -188,6 +198,26 @@ export async function runCliCommand(argv, options = {}) {
   try {
     let data
     switch (cmd) {
+      case 'setup':
+        data = await manager.bootstrapSetup({
+          mode: flags.mode === 'desktop' ? 'desktop' : 'web',
+          version: flags.version || 'latest',
+          instanceId: flags.id || flags.instance,
+          displayName: flags.displayName,
+          profileName: flags.profile,
+          dshHome: flags.dshHome,
+          installDir: flags.installDir,
+          host: flags.host || '127.0.0.1',
+          port: flags.port ? Number(flags.port) : 3480,
+          gatewaySpec: flags.gatewaySpec,
+          skipGateway: flags.skipGateway,
+          start: flags.start,
+          manifestPath: flags.manifest,
+          offlineDir: flags.offlineDir,
+          registry: flags.registry,
+          dryRun: flags.dryRun,
+        })
+        break
       case 'init':
         data = await manager.init()
         break
@@ -259,6 +289,7 @@ export async function runCliCommand(argv, options = {}) {
             targetVersion: flags.version,
             manifestPath: flags.manifest,
             offlineDir: flags.offlineDir,
+            registry: flags.registry,
             dryRun: flags.dryRun,
           })
         } else {
@@ -366,6 +397,28 @@ export async function runCliCommand(argv, options = {}) {
 
 function formatHumanSummary(cmd, sub, data) {
   if (!data || typeof data !== 'object') return String(data)
+  if (cmd === 'setup') {
+    const lines = [
+      data.dryRun
+        ? `Setup Preview (${data.mode})`
+        : `Setup Complete (${data.mode})`,
+    ]
+    const inst = data.instance ?? data.plannedInstance
+    if (inst) {
+      lines.push(`Instance: ${inst.displayName} (${inst.id}) | Profile: ${data.profile?.name ?? inst.profileName}`)
+      lines.push(`DSH Version: ${data.installation?.version ?? inst.version ?? 'latest'}`)
+    }
+    if (Array.isArray(data.steps)) {
+      for (const s of data.steps) {
+        lines.push(`- ${s.step}: ${s.status}${s.version ? ` (${s.version})` : ''}${s.pid ? ` (pid=${s.pid})` : ''}`)
+      }
+    }
+    if (Array.isArray(data.nextSteps) && data.nextSteps.length > 0) {
+      lines.push('Next steps:')
+      for (const n of data.nextSteps) lines.push(`  ${n}`)
+    }
+    return lines.join('\n')
+  }
   if (cmd === 'status' && data.status) {
     return [
       `Instance: ${data.instance.displayName} (${data.instance.id})`,
@@ -395,22 +448,24 @@ async function runInteractiveMenu(stateDir) {
   try {
     while (true) {
       console.log('\n=== XiaoxingBot Gateway V1 — Local Suite Manager ===')
-      console.log('1) Discover existing DSH installations')
-      console.log('2) List instances')
-      console.log('3) Show instance status')
-      console.log('4) Run full diagnostics')
-      console.log('5) Inspect offline command config')
-      console.log('6) List backups / tasks / recent logs')
+      console.log('1) Setup from scratch (Web CLI + @xiaoxing/gateway, dry-run preview)')
+      console.log('2) Discover existing DSH installations')
+      console.log('3) List instances')
+      console.log('4) Show instance status')
+      console.log('5) Run full diagnostics')
+      console.log('6) Inspect offline command config')
+      console.log('7) List backups / tasks / recent logs')
       console.log('0) Exit')
-      const choice = (await rl.question('\nSelect an option [0-6]: ')).trim()
+      const choice = (await rl.question('\nSelect an option [0-7]: ')).trim()
       if (choice === '0' || choice.toLowerCase() === 'q') break
       const mapping = {
-        '1': ['discover'],
-        '2': ['instance', 'list'],
-        '3': ['status'],
-        '4': ['doctor', 'check', '--full'],
-        '5': ['commands', 'list'],
-        '6': ['logs', '--limit', '20'],
+        '1': ['setup', '--mode', 'web', '--dry-run'],
+        '2': ['discover'],
+        '3': ['instance', 'list'],
+        '4': ['status'],
+        '5': ['doctor', 'check', '--full'],
+        '6': ['commands', 'list'],
+        '7': ['logs', '--limit', '20'],
       }
       const cmdArgs = mapping[choice]
       if (!cmdArgs) {

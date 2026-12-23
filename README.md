@@ -4,6 +4,34 @@
 
 > **V1 边界说明**：本版本聚焦本机实例管理、小星插件协调、按需诊断修复与原生命令贡献标准 V1。**不包含**反向代理、公网登录页、换证转发、TLS 证书管理、后台常驻守护进程或定时健康检查。前端仅管理当前运行中的单一实例，DSH 宿主版本在前端为只读展示（安装、升级、回退与卸载仅在独立部署脚本提供）。
 
+## 快速安装
+
+### 方式 A：已有 DSH，直接安装 `@xiaoxing/gateway` 插件（无需克隆仓库）
+
+```bash
+dsh plugin add github:xiaoxing-nya/xiaoxing-gateway-dsh
+```
+
+### 方式 B：空机器从 0 一键部署（免手工 `git clone`）
+
+- **Linux / macOS（Shell）**：
+  ```sh
+  # 仅拉取独立 CLI 到 ~/.dsh/xiaoxing/cli
+  curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh
+
+  # 一条命令从 0 安装 DSH Web + 注册回环实例 + 安装 @xiaoxing/gateway + 启动
+  curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh -s -- setup --mode web --start
+  ```
+- **Windows（PowerShell）**：
+  ```powershell
+  # 仅拉取独立 CLI 到 %USERPROFILE%\.dsh\xiaoxing\cli
+  irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1 | iex
+
+  # 一条命令从 0 预览或安装 DSH Web + @xiaoxing/gateway
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1))) setup --mode web --start
+  ```
+  支持通过环境变量 `XIAOXING_ARCHIVE_URL`（镜像或本地离线压缩包）、`XIAOXING_CLI_DIR`、`XIAOXING_REF` 定制来源；所有写操作均支持 `--dry-run` 预演。
+
 ## 核心能力
 
 1. **命令接口标准 V1（`xiaoxingCommands`）**

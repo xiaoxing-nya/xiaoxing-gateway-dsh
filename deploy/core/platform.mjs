@@ -14,11 +14,14 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
-import { mkdir, readFile, readlink, rm, writeFile } from 'node:fs/promises'
+import { closeSync, createWriteStream, existsSync, mkdirSync, openSync } from 'node:fs'
+import { mkdir, open, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { isPidAlive, pathExists, readJsonSafe } from './fs-atomic.mjs'
+import { fetchDesktopFeedRelease, verifyArtifactChecksum } from './release.mjs'
 
 /**
  * Known official Desktop feed URLs verified from actual installations.
@@ -28,9 +31,10 @@ export const VERIFIED_DESKTOP_FEEDS = Object.freeze({
   'win32-x64': {
     verified: true,
     channel: 'stable',
+    feedManifest: 'stable.yml',
     feedUrl: 'https://download.deepseek.com/dsh-desk/feeds/win-x64/',
     publisher: 'Hangzhou DeepSeek Artificial Intelligence Co., Ltd.',
-    note: 'Verified from local Windows x64 DSH Desktop 0.3.0-rc.4 app-update.yml.',
+    note: 'Verified from local Windows x64 DSH Desktop app-update.yml and live stable.yml feed.',
   },
   'darwin-arm64': {
     verified: false,
@@ -369,6 +373,48 @@ export function buildInstanceLaunchArgs(instance, profile) {
  * Create the real cross-platform OS adapter. All mutating methods support
  * `dryRun: true` and can be overridden cleanly in isolated unit tests.
  */
+async function readDesktopAsarVersion(asarPath) {
+  let fh = null
+  try {
+    fh = await open(asarPath, 'r')
+    const pre = Buffer.alloc(16)
+    const { bytesRead } = await fh.read(pre, 0, 16, 0)
+    if (bytesRead < 16) return null
+    const headerPickleSize = pre.readUInt32LE(4)
+    const headerJsonLen = pre.readUInt32LE(12)
+    if (headerJsonLen <= 0 || headerJsonLen > 32 * 1024 * 1024) return null
+    const hdrBuf = Buffer.alloc(headerJsonLen)
+    await fh.read(hdrBuf, 0, headerJsonLen, 16)
+    const header = JSON.parse(hdrBuf.toString('utf8'))
+    const entry = header?.files?.dsh?.files?.node_modules?.files?.['@deepseek-ai']?.files?.dsh?.files?.['package.json']
+      ?? header?.files?.['package.json']
+    if (!entry || typeof entry.size !== 'number' || entry.size <= 0 || entry.size > 1024 * 1024) return null
+    const offset = Number(entry.offset)
+    if (!Number.isFinite(offset) || offset < 0) return null
+    const fileBuf = Buffer.alloc(entry.size)
+    await fh.read(fileBuf, 0, entry.size, 8 + headerPickleSize + offset)
+    const pkg = JSON.parse(fileBuf.toString('utf8'))
+    return typeof pkg?.version === 'string' && pkg.version.trim() ? pkg.version.trim() : null
+  } catch {
+    return null
+  } finally {
+    if (fh) await fh.close().catch(() => {})
+  }
+}
+
+function resolveDesktopPathsFromAsar(rawPath, platform) {
+  const match = /^(.*?)([\\/])app\.asar(?:[\\/].*)?$/iu.exec(rawPath)
+  if (!match) return null
+  const resourcesDir = resolve(match[1])
+  const asarPath = join(resourcesDir, 'app.asar')
+  const parent = dirname(resourcesDir)
+  const installDir = platform === 'darwin' && basename(parent).toLowerCase() === 'contents'
+    ? dirname(parent)
+    : parent
+  const cliPath = join(resourcesDir, 'runtime', 'cli', 'bin', platform === 'win32' ? 'dsh.cmd' : 'dsh')
+  return { resourcesDir, asarPath, installDir, cliPath }
+}
+
 export function createPlatformAdapter(overrides = {}) {
   const platform = overrides.platform ?? process.platform
   const arch = overrides.arch ?? process.arch
@@ -393,7 +439,7 @@ export function createPlatformAdapter(overrides = {}) {
     async detectExistingInstallations() {
       const found = []
       const candidates = []
-      if (process.env.DSH_INSTALL_DIR) {
+      if (platform === process.platform && process.env.DSH_INSTALL_DIR) {
         candidates.push({ source: 'env', path: process.env.DSH_INSTALL_DIR })
       }
       if (platform === 'win32' && process.env.LOCALAPPDATA) {
@@ -404,7 +450,7 @@ export function createPlatformAdapter(overrides = {}) {
           installDir: winDeskRoot,
           executablePath: join(winDeskRoot, 'DeepSeek Harness.exe'),
           cliPath: join(winDeskRoot, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd'),
-          pkgJsonPath: join(winDeskRoot, 'resources', 'app.asar', 'package.json'),
+          asarPath: join(winDeskRoot, 'resources', 'app.asar'),
         })
       } else if (platform === 'darwin') {
         const macDeskRoot = '/Applications/DeepSeek Harness.app'
@@ -414,7 +460,7 @@ export function createPlatformAdapter(overrides = {}) {
           installDir: macDeskRoot,
           executablePath: join(macDeskRoot, 'Contents', 'MacOS', 'DeepSeek Harness'),
           cliPath: join(macDeskRoot, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh'),
-          pkgJsonPath: join(macDeskRoot, 'Contents', 'Resources', 'app.asar', 'package.json'),
+          asarPath: join(macDeskRoot, 'Contents', 'Resources', 'app.asar'),
         })
       } else if (platform === 'linux') {
         // Check `dsh` on PATH on Linux
@@ -444,11 +490,7 @@ export function createPlatformAdapter(overrides = {}) {
       for (const item of candidates) {
         if (item.source === 'desktop-standard') {
           if (await pathExists(item.executablePath)) {
-            let version = 'unknown'
-            const pkg = await readJsonSafe(item.pkgJsonPath)
-            if (pkg.exists && !pkg.error && typeof pkg.value?.version === 'string') {
-              version = pkg.value.version
-            }
+            const version = (item.asarPath && await readDesktopAsarVersion(item.asarPath)) || 'unknown'
             found.push({
               kind: 'desktop',
               source: 'adopted',
@@ -461,21 +503,33 @@ export function createPlatformAdapter(overrides = {}) {
             })
           }
         } else if (item.source === 'env') {
-          const pkg = await readJsonSafe(join(item.path, 'package.json'))
-          const version = pkg.exists && !pkg.error && typeof pkg.value?.version === 'string' ? pkg.value.version : 'unknown'
-          const isAsar = item.path.toLowerCase().includes('app.asar')
-          found.push({
-            kind: isAsar ? 'desktop' : 'web-cli',
-            source: 'adopted',
-            version,
-            installDir: isAsar ? resolve(item.path, '../../../../..') : item.path,
-            executablePath: process.env.DSH_NODE_EXECUTABLE || item.path,
-            cliPath: isAsar
-              ? join(resolve(item.path, '../../../../..'), 'resources', 'runtime', 'cli', 'bin', platform === 'win32' ? 'dsh.cmd' : 'dsh')
-              : join(item.path, 'lib', 'bin.js'),
-            platform,
-            arch,
-          })
+          const asarResolved = resolveDesktopPathsFromAsar(item.path, platform)
+          if (asarResolved) {
+            const version = (await readDesktopAsarVersion(asarResolved.asarPath)) || 'unknown'
+            found.push({
+              kind: 'desktop',
+              source: 'adopted',
+              version,
+              installDir: asarResolved.installDir,
+              executablePath: process.env.DSH_NODE_EXECUTABLE || join(asarResolved.installDir, platform === 'win32' ? 'DeepSeek Harness.exe' : 'Contents/MacOS/DeepSeek Harness'),
+              cliPath: (await pathExists(asarResolved.cliPath)) ? asarResolved.cliPath : null,
+              platform,
+              arch,
+            })
+          } else {
+            const pkg = await readJsonSafe(join(item.path, 'package.json'))
+            const version = pkg.exists && !pkg.error && typeof pkg.value?.version === 'string' ? pkg.value.version : 'unknown'
+            found.push({
+              kind: 'web-cli',
+              source: 'adopted',
+              version,
+              installDir: item.path,
+              executablePath: process.env.DSH_NODE_EXECUTABLE || item.path,
+              cliPath: join(item.path, 'lib', 'bin.js'),
+              platform,
+              arch,
+            })
+          }
         }
       }
 
@@ -681,12 +735,17 @@ export function createPlatformAdapter(overrides = {}) {
         outFd = openSync(logFile, 'a')
       }
       try {
+        const pathSep = platform === 'win32' ? ';' : ':'
+        const binDir = dirname(exe)
+        const envPath = process.env.PATH ? `${binDir}${pathSep}${process.env.PATH}` : binDir
         const child = spawn(exe, args, {
           detached: true,
           stdio: ['ignore', outFd, outFd],
           windowsHide: true,
+          shell: platform === 'win32' && exe.toLowerCase().endsWith('.cmd'),
           env: {
             ...process.env,
+            PATH: envPath,
             DSH_HOME: profile.dshHome,
             DSH_PROFILE: profile.name,
             DSH_PROFILE_DIR: profile.profileDir,
@@ -767,15 +826,265 @@ export function createPlatformAdapter(overrides = {}) {
       if (dryRun) {
         return { ok: true, dryRun: true, exitCode: 0, command: [cli, ...fullArgs], message: `[dry-run] ${cli} ${fullArgs.join(' ')}` }
       }
+      const pathSep = platform === 'win32' ? ';' : ':'
+      const binDir = dirname(cli)
+      const envPath = process.env.PATH ? `${binDir}${pathSep}${process.env.PATH}` : binDir
       const res = spawnSync(cli, fullArgs, {
         stdio: ['inherit', 2, 2],
-        env: { ...process.env, DSH_HOME: profile.dshHome },
+        env: { ...process.env, PATH: envPath, DSH_HOME: profile.dshHome },
         shell: platform === 'win32' && cli.toLowerCase().endsWith('.cmd'),
       })
       if (res.error) {
         return { ok: false, exitCode: 1, message: res.error.message }
       }
       return { ok: res.status === 0, exitCode: res.status ?? 1, command: [cli, ...fullArgs] }
+    },
+
+    /**
+     * Install or switch `@deepseek-ai/dsh` (Web CLI mode) into a dedicated prefix directory.
+     * Also ensures `pnpm` is available inside `<installDir>/node_modules/.bin` so `dsh plugin add`
+     * works cleanly on fresh hosts without requiring global pnpm installation.
+     */
+    async installDshWeb({
+      installDir,
+      version = 'latest',
+      packageSpec = null,
+      registry = null,
+      ensurePnpm = true,
+      dryRun = false,
+    } = {}) {
+      const targetDir = resolve(installDir)
+      const binName = platform === 'win32' ? 'dsh.cmd' : 'dsh'
+      const executablePath = join(targetDir, 'node_modules', '.bin', binName)
+      const dshSpec = typeof packageSpec === 'string' && packageSpec.trim()
+        ? packageSpec.trim()
+        : `@deepseek-ai/dsh@${version || 'latest'}`
+      const packages = [dshSpec]
+      const isLocalArtifact = Boolean(
+        typeof packageSpec === 'string'
+        && packageSpec.trim()
+        && (existsSync(packageSpec) || /\.(tgz|tar\.gz)$/iu.test(packageSpec.trim())),
+      )
+      if (ensurePnpm && !isLocalArtifact) {
+        const pnpmBin = join(targetDir, 'node_modules', '.bin', platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
+        if (!existsSync(pnpmBin)) packages.push('pnpm@10')
+      }
+      const npmCmd = platform === 'win32' ? 'npm.cmd' : 'npm'
+      const npmArgs = ['install', '--no-audit', '--no-fund', '--prefix', targetDir]
+      if (typeof registry === 'string' && registry.trim()) {
+        npmArgs.push('--registry', registry.trim())
+      }
+      npmArgs.push(...packages)
+
+      if (dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          installDir: targetDir,
+          executablePath,
+          cliPath: executablePath,
+          version: version || 'latest',
+          command: [npmCmd, ...npmArgs],
+          message: `[dry-run] Would run: ${npmCmd} ${npmArgs.join(' ')}`,
+        }
+      }
+
+      await mkdir(targetDir, { recursive: true })
+      const res = spawnSync(npmCmd, npmArgs, {
+        stdio: ['inherit', 2, 2],
+        shell: platform === 'win32',
+        env: process.env,
+      })
+      if (res.error) {
+        return {
+          ok: false,
+          code: 'NPM_EXEC_FAILED',
+          message: `Failed to execute ${npmCmd}: ${res.error.message}`,
+          command: [npmCmd, ...npmArgs],
+        }
+      }
+      if (res.status !== 0) {
+        return {
+          ok: false,
+          code: 'DSH_INSTALL_FAILED',
+          exitCode: res.status ?? 1,
+          message: `${npmCmd} install exited with status ${res.status ?? 1}`,
+          command: [npmCmd, ...npmArgs],
+        }
+      }
+      if (!(await pathExists(executablePath))) {
+        return {
+          ok: false,
+          code: 'DSH_BINARY_MISSING',
+          message: `Expected DSH executable was not created at ${executablePath}`,
+          command: [npmCmd, ...npmArgs],
+        }
+      }
+
+      let installedVersion = version
+      const pkg = await readJsonSafe(join(targetDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+      if (pkg.exists && !pkg.error && typeof pkg.value?.version === 'string') {
+        installedVersion = pkg.value.version
+      } else {
+        const verRes = spawnSync(executablePath, ['--version'], {
+          encoding: 'utf8',
+          timeout: 10_000,
+          shell: platform === 'win32',
+        })
+        if (verRes.status === 0 && verRes.stdout?.trim()) {
+          installedVersion = verRes.stdout.trim()
+        }
+      }
+
+      return {
+        ok: true,
+        installDir: targetDir,
+        executablePath,
+        cliPath: executablePath,
+        version: installedVersion,
+        command: [npmCmd, ...npmArgs],
+      }
+    },
+
+    /**
+     * Download, verify (SHA-512 / SHA-256), and launch the official Desktop installer.
+     * Never mutates `app.asar` in place; refuses unverified Desktop platforms unless
+     * an explicit `--manifest` + `--offline-dir` artifact is supplied.
+     */
+    async installDshDesktop({
+      downloadDir,
+      version = null,
+      artifactInfo = null,
+      dryRun = false,
+      launchInstaller = true,
+      fetchImpl = globalThis.fetch,
+    } = {}) {
+      const caps = describePlatformCapabilities({ platform, arch })
+      let installerPath = null
+      let resolvedVersion = version
+      let downloadUrl = null
+      let expectedSha512 = null
+      let expectedSize = null
+
+      if (artifactInfo?.resolvedPath) {
+        installerPath = artifactInfo.resolvedPath
+        resolvedVersion = version || artifactInfo.version || 'custom'
+      } else {
+        if (!caps.desktopFeed?.verified || !caps.desktopFeed.feedUrl) {
+          return {
+            ok: false,
+            code: 'UNSUPPORTED_PLATFORM',
+            message: `No verified official Desktop feed for ${platform}-${arch}; supply --manifest and --offline-dir, or use --mode web.`,
+          }
+        }
+        const release = await fetchDesktopFeedRelease(caps.desktopFeed.feedUrl, {
+          channel: caps.desktopFeed.channel || 'stable',
+          fetchImpl,
+        })
+        if (version && version !== 'latest' && release.version !== version) {
+          return {
+            ok: false,
+            code: 'DESKTOP_VERSION_MISMATCH',
+            message: `Official ${platform}-${arch} ${caps.desktopFeed.channel} feed currently offers ${release.version}, not ${version}. Supply --manifest and --offline-dir to install a pinned Desktop version.`,
+            feedRelease: release,
+          }
+        }
+        resolvedVersion = release.version
+        downloadUrl = release.downloadUrl
+        expectedSha512 = release.sha512
+        expectedSize = release.size
+      }
+
+      if (dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          version: resolvedVersion,
+          installerPath,
+          downloadUrl,
+          sha512: expectedSha512,
+          size: expectedSize,
+          message: installerPath
+            ? `[dry-run] Would launch verified local Desktop installer ${installerPath}`
+            : `[dry-run] Would download and verify Desktop ${resolvedVersion} from ${downloadUrl}`,
+        }
+      }
+
+      if (!installerPath) {
+        const targetDownloadDir = resolve(downloadDir)
+        await mkdir(targetDownloadDir, { recursive: true })
+        const fileName = basename(new URL(downloadUrl).pathname) || `deepseek-harness-${resolvedVersion}.exe`
+        const finalPath = join(targetDownloadDir, fileName)
+        const partialPath = `${finalPath}.partial`
+
+        // Reuse cached installer if checksum already matches.
+        let reuseExisting = false
+        if (await pathExists(finalPath)) {
+          const check = await verifyArtifactChecksum(finalPath, {
+            sha512: expectedSha512 ?? undefined,
+            bytes: expectedSize ?? undefined,
+          })
+          reuseExisting = check.ok
+        }
+
+        if (!reuseExisting) {
+          const res = await fetchImpl(downloadUrl)
+          if (!res.ok || !res.body) {
+            return {
+              ok: false,
+              code: 'DOWNLOAD_FAILED',
+              message: `Failed to download Desktop installer from ${downloadUrl} (HTTP ${res.status})`,
+            }
+          }
+          await pipeline(Readable.fromWeb(res.body), createWriteStream(partialPath))
+          const check = await verifyArtifactChecksum(partialPath, {
+            sha512: expectedSha512 ?? undefined,
+            bytes: expectedSize ?? undefined,
+          })
+          if (!check.ok) {
+            await rm(partialPath, { force: true }).catch(() => {})
+            return {
+              ok: false,
+              code: check.code || 'ARTIFACT_VERIFICATION_FAILED',
+              message: check.message,
+            }
+          }
+          await rename(partialPath, finalPath)
+        }
+        installerPath = finalPath
+      }
+
+      if (launchInstaller) {
+        const run = spawnSync(installerPath, [], {
+          stdio: 'inherit',
+          windowsHide: false,
+        })
+        if (run.error) {
+          return {
+            ok: false,
+            code: 'INSTALLER_LAUNCH_FAILED',
+            installerPath,
+            message: `Failed to run Desktop installer ${installerPath}: ${run.error.message}`,
+          }
+        }
+        if (run.status !== 0) {
+          return {
+            ok: false,
+            code: 'INSTALLER_FAILED',
+            installerPath,
+            exitCode: run.status ?? 1,
+            message: `Desktop installer exited with status ${run.status ?? 1}`,
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        version: resolvedVersion,
+        installerPath,
+        downloadUrl,
+        launched: launchInstaller,
+      }
     },
 
     ...overrides,

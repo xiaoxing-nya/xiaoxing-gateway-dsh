@@ -16,6 +16,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildRedactedDiagnosticReport, isXiaoxingPackage, runDiagnostics } from './diagnostics.mjs'
@@ -29,6 +30,8 @@ import { createScopedSnapshot, detectInterruptedTransactions, recoverInterrupted
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 const RUNNER_SCRIPT = join(CURRENT_DIR, 'runner.mjs')
+const REPO_ROOT_CANDIDATE = resolve(CURRENT_DIR, '..', '..')
+export const DEFAULT_GATEWAY_GIT_SPEC = 'github:xiaoxing-nya/xiaoxing-gateway-dsh'
 
 function makeError(code, message, details) {
   const err = new Error(message)
@@ -571,6 +574,7 @@ export class GatewayManager {
     targetVersion,
     manifestPath,
     offlineDir,
+    registry,
     dryRun = false,
     irreversibleMigration = false,
     applyHook,
@@ -629,7 +633,7 @@ export class GatewayManager {
         metadata: { previousVersion: installation.version, targetVersion: targetVersion ?? installation.version },
       },
       preCheck: async () => {
-        if (installation.kind === 'desktop' && !artifactInfo && operation !== 'rollback' && !applyHook) {
+        if (installation.kind === 'desktop' && !artifactInfo && operation !== 'rollback' && operation !== 'uninstall' && !applyHook) {
           const feed = target.installation.platform ? createPlatformAdapter({ platform: installation.platform, arch: installation.arch }).getCapabilities().desktopFeed : null
           if (!feed?.verified) {
             return {
@@ -638,11 +642,92 @@ export class GatewayManager {
             }
           }
         }
+        if (installation.kind === 'web-cli' && installation.source === 'adopted' && operation !== 'uninstall' && !applyHook) {
+          const hasPrefixPkg = await pathExists(join(installation.installDir, 'node_modules', '@deepseek-ai', 'dsh'))
+          if (!hasPrefixPkg) {
+            return {
+              ok: false,
+              message: `Adopted Web CLI installation "${installation.id}" (${installation.installDir}) is not a managed npm prefix. Create a managed installation with "xiaoxing setup --mode web" instead of mutating a system binary directory.`,
+            }
+          }
+        }
+        if (operation !== 'uninstall' && !applyHook) {
+          const reg = await this.store.readRegistry()
+          const runningIds = []
+          for (const aff of Object.values(reg.instances)) {
+            if (aff.installationId !== installation.id) continue
+            const pid = aff.runtimeMeta?.lastPid
+            if (!Number.isInteger(pid) || pid <= 0) continue
+            const inspected = await this.platform.inspectProcess(pid)
+            const alive = Boolean(inspected?.alive) || checkPidAlive(pid)
+            if (!alive) continue
+            const owner = verifyProcessOwnership(
+              { pid, commandLine: inspected?.commandLine, executablePath: inspected?.executablePath },
+              { instance: aff, installation, profile: reg.profiles[aff.profileId] ?? null },
+            )
+            if (owner.owned) runningIds.push(aff.id)
+          }
+          if (runningIds.length > 0) {
+            return {
+              ok: false,
+              message: `Cannot ${operation} DSH while affected instance(s) are still running: ${runningIds.join(', ')}. Stop them first (e.g. xiaoxing stop --instance ${runningIds[0]}).`,
+            }
+          }
+        }
         return { ok: true, message: `Impact checked (${impact.affectedCount} instance(s))` }
       },
       apply: async tx => {
+        let resolvedVersion = targetVersion || installation.version
+        let updatedPaths = null
+        let installOutcome = null
         if (typeof applyHook === 'function') {
           await applyHook({ installation, profile, targetVersion, artifactInfo, tx })
+        } else if (operation === 'uninstall') {
+          await this.store.mutateRegistry(reg => {
+            delete reg.instances[instance.id]
+            const remaining = Object.values(reg.instances).filter(i => i.installationId === installation.id)
+            if (remaining.length === 0) delete reg.installations[installation.id]
+            if (reg.defaultInstanceId === instance.id) {
+              reg.defaultInstanceId = Object.keys(reg.instances)[0] ?? null
+            }
+            return reg
+          })
+          return { uninstalled: true, preservedUserData: true }
+        } else if (installation.kind === 'web-cli') {
+          const wantedVersion = targetVersion || (operation === 'upgrade' ? 'latest' : installation.version)
+          const res = await this.platform.installDshWeb({
+            installDir: installation.installDir,
+            version: wantedVersion,
+            packageSpec: artifactInfo?.resolvedPath ?? artifactInfo?.package ?? null,
+            registry,
+            dryRun: false,
+          })
+          if (!res?.ok) {
+            throw makeError(res?.code || 'DSH_INSTALL_FAILED', res?.message || `Failed to ${operation} DSH Web CLI`)
+          }
+          installOutcome = res
+          resolvedVersion = res.version || resolvedVersion
+          updatedPaths = { executablePath: res.executablePath, cliPath: res.cliPath }
+        } else if (installation.kind === 'desktop') {
+          const res = await this.platform.installDshDesktop({
+            downloadDir: join(this.store.stateDir, 'downloads'),
+            version: targetVersion || null,
+            artifactInfo,
+            dryRun: false,
+          })
+          if (!res?.ok) {
+            throw makeError(res?.code || 'DSH_INSTALL_FAILED', res?.message || `Failed to ${operation} DSH Desktop`)
+          }
+          installOutcome = res
+          resolvedVersion = res.version || resolvedVersion
+          const detected = (await this.platform.detectExistingInstallations()).find(item => item.kind === 'desktop')
+          if (detected) {
+            updatedPaths = {
+              installDir: detected.installDir,
+              executablePath: detected.executablePath,
+              cliPath: detected.cliPath,
+            }
+          }
         }
         if (operation === 'uninstall') {
           await this.store.mutateRegistry(reg => {
@@ -656,10 +741,13 @@ export class GatewayManager {
           })
           return { uninstalled: true, preservedUserData: true }
         }
-        const nextVersion = targetVersion || installation.version
+        const nextVersion = resolvedVersion || installation.version
         await this.store.mutateRegistry(reg => {
           const instl = reg.installations[installation.id]
           instl.version = nextVersion
+          if (updatedPaths?.installDir) instl.installDir = updatedPaths.installDir
+          if (updatedPaths?.executablePath) instl.executablePath = updatedPaths.executablePath
+          if (updatedPaths?.cliPath) instl.cliPath = updatedPaths.cliPath
           if (!instl.healthyVersions.includes(nextVersion)) {
             instl.healthyVersions.push(nextVersion)
           }
@@ -670,10 +758,23 @@ export class GatewayManager {
           }
           return reg
         })
-        return { previousVersion: installation.version, version: nextVersion, affectedInstances: impact.affectedInstances }
+        return {
+          previousVersion: installation.version,
+          version: nextVersion,
+          affectedInstances: impact.affectedInstances,
+          ...(installOutcome ? { installOutcome } : {}),
+        }
       },
       verify: verifyHook,
       onRollback: async () => {
+        if (!applyHook && operation !== 'uninstall' && installation.kind === 'web-cli' && installation.version && installation.version !== 'unknown') {
+          await this.platform.installDshWeb({
+            installDir: installation.installDir,
+            version: installation.version,
+            registry,
+            dryRun: false,
+          }).catch(() => {})
+        }
         await this.store.mutateRegistry(reg => {
           if (reg.installations[installation.id]) {
             reg.installations[installation.id].version = installation.version
@@ -684,6 +785,328 @@ export class GatewayManager {
     })
 
     return { ...txRes, impact }
+  }
+
+  /**
+   * Resolve default `@xiaoxing/gateway` install spec:
+   * - Explicit `--gateway-spec` always wins.
+   * - If running inside a full `@xiaoxing/gateway` package checkout, defaults to that local directory.
+   * - Otherwise (e.g. remote bootstrapper under `~/.dsh/xiaoxing/cli`), defaults to GitHub repo spec.
+   */
+  async resolveDefaultGatewaySpec(explicitSpec) {
+    if (typeof explicitSpec === 'string' && explicitSpec.trim()) {
+      return explicitSpec.trim()
+    }
+    if (existsSync(join(REPO_ROOT_CANDIDATE, 'index.js'))) {
+      const pkg = await readJsonSafe(join(REPO_ROOT_CANDIDATE, 'package.json'))
+      if (pkg.exists && !pkg.error && pkg.value?.name === '@xiaoxing/gateway') {
+        return REPO_ROOT_CANDIDATE
+      }
+    }
+    return DEFAULT_GATEWAY_GIT_SPEC
+  }
+
+  /**
+   * One-command from-scratch setup (`xiaoxing setup`):
+   * 1. Initialize standalone manager state store.
+   * 2. Install (or reuse) real DSH Web CLI or verified official Desktop installer.
+   * 3. Register / adopt the local instance (loopback-only default `127.0.0.1` for Web).
+   * 4. Install `@xiaoxing/gateway` into the target profile via official `dsh plugin add`.
+   * 5. Optionally start the instance (`start: true`) and return verified live status.
+   */
+  async bootstrapSetup({
+    mode = 'web',
+    version = 'latest',
+    instanceId,
+    displayName,
+    profileName,
+    dshHome,
+    installDir,
+    host = '127.0.0.1',
+    port = 3480,
+    gatewaySpec,
+    skipGateway = false,
+    start = false,
+    manifestPath,
+    offlineDir,
+    registry,
+    dryRun = false,
+  } = {}) {
+    const resolvedMode = mode === 'desktop' ? 'desktop' : 'web'
+    const resolvedDshHome = resolve(dshHome || process.env.DSH_HOME || join(homedir(), '.dsh'))
+    const resolvedProfile = profileName || (resolvedMode === 'desktop' ? 'desktop' : 'web')
+    const resolvedId = instanceId || (resolvedMode === 'desktop' ? 'desktop-main' : 'web-main')
+    const resolvedDisplayName = displayName || (resolvedMode === 'desktop' ? 'Xiaoxing DSH Desktop' : 'Xiaoxing DSH Web')
+    const resolvedInstallDir = resolve(installDir || join(resolvedDshHome, 'xiaoxing', resolvedMode === 'desktop' ? 'dsh-desktop' : 'dsh-web'))
+    const resolvedGatewaySpec = await this.resolveDefaultGatewaySpec(gatewaySpec)
+
+    const steps = []
+    let manifestArtifact = null
+    let requestedVersion = version
+    let manifestHasGateway = false
+
+    if (manifestPath) {
+      const loaded = await loadReleaseManifest(manifestPath)
+      manifestHasGateway = Boolean(loaded.manifest.plugins?.['@xiaoxing/gateway'])
+      const artifactKey = resolvedMode === 'desktop'
+        ? `${this.platform.platform}-${this.platform.arch}-desktop`
+        : 'web-cli'
+      const entry = loaded.manifest.dsh?.artifacts?.[artifactKey]
+      if (!entry) {
+        throw makeError(
+          'UNSUPPORTED_PLATFORM',
+          `Release manifest has no "${artifactKey}" artifact for ${this.platform.platform}-${this.platform.arch}.`,
+        )
+      }
+      if (entry.file || entry.path) {
+        const verified = await resolveOfflineArtifact(entry, offlineDir ?? loaded.baseDir)
+        if (!verified.ok) {
+          throw makeError('ARTIFACT_VERIFICATION_FAILED', verified.message, verified)
+        }
+        manifestArtifact = { ...entry, ...verified }
+      } else {
+        manifestArtifact = entry
+      }
+      if (!requestedVersion || requestedVersion === 'latest') {
+        requestedVersion = loaded.manifest.dsh?.version || requestedVersion
+      }
+    }
+
+    // Step 1: Initialize standalone state store (skip disk writes on dry-run if uninitialized)
+    const wasInitialized = await this.store.isInitialized()
+    if (!dryRun) {
+      await this.init()
+    }
+    steps.push({ step: 'init', status: dryRun ? 'preview' : 'ok', stateDir: this.store.stateDir, alreadyInitialized: wasInitialized })
+
+    // Step 2: Install or verify DSH host
+    let dshResult
+    if (resolvedMode === 'web') {
+      dshResult = await this.platform.installDshWeb({
+        installDir: resolvedInstallDir,
+        version: requestedVersion || 'latest',
+        packageSpec: manifestArtifact?.resolvedPath ?? manifestArtifact?.package ?? null,
+        registry,
+        dryRun,
+      })
+    } else {
+      const existingDesktop = (await this.platform.detectExistingInstallations()).find(i => i.kind === 'desktop')
+      if (existingDesktop && (!requestedVersion || requestedVersion === 'latest' || existingDesktop.version === requestedVersion)) {
+        dshResult = {
+          ok: true,
+          reusedExisting: true,
+          installDir: existingDesktop.installDir,
+          executablePath: existingDesktop.executablePath,
+          cliPath: existingDesktop.cliPath,
+          version: existingDesktop.version,
+        }
+      } else {
+        dshResult = await this.platform.installDshDesktop({
+          downloadDir: join(this.store.stateDir, 'downloads'),
+          version: requestedVersion === 'latest' ? null : requestedVersion,
+          artifactInfo: manifestArtifact,
+          dryRun,
+        })
+        if (dshResult.ok && !dryRun) {
+          const detected = (await this.platform.detectExistingInstallations()).find(i => i.kind === 'desktop')
+          if (detected) {
+            dshResult = {
+              ...dshResult,
+              installDir: detected.installDir,
+              executablePath: detected.executablePath,
+              cliPath: detected.cliPath,
+              version: detected.version !== 'unknown' ? detected.version : dshResult.version,
+            }
+          }
+        }
+      }
+    }
+
+    if (!dshResult?.ok) {
+      return {
+        ok: false,
+        code: dshResult?.code || 'DSH_INSTALL_FAILED',
+        message: dshResult?.message || `Failed to install DSH (${resolvedMode})`,
+        steps,
+        dshResult,
+      }
+    }
+    steps.push({ step: 'install_dsh', status: dryRun ? 'preview' : 'ok', mode: resolvedMode, ...dshResult })
+
+    if (dryRun) {
+      steps.push({
+        step: 'register_instance',
+        status: 'preview',
+        instanceId: resolvedId,
+        mode: resolvedMode,
+        profileName: resolvedProfile,
+        dshHome: resolvedDshHome,
+        host,
+        port,
+      })
+      if (!skipGateway) {
+        steps.push({
+          step: 'install_gateway',
+          status: 'preview',
+          packageName: '@xiaoxing/gateway',
+          spec: resolvedGatewaySpec,
+          profileName: resolvedProfile,
+        })
+      }
+      if (start) {
+        steps.push({ step: 'start_instance', status: 'preview', instanceId: resolvedId })
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        mode: resolvedMode,
+        steps,
+        plannedInstance: {
+          id: resolvedId,
+          displayName: resolvedDisplayName,
+          mode: resolvedMode,
+          profileName: resolvedProfile,
+          dshHome: resolvedDshHome,
+          installDir: dshResult.installDir ?? resolvedInstallDir,
+          version: dshResult.version,
+          host,
+          port,
+        },
+        gatewaySpec: skipGateway ? null : resolvedGatewaySpec,
+      }
+    }
+
+    // Step 3: Register or update instance cleanly (idempotent on re-run)
+    let registered
+    const currentReg = await this.store.readRegistry()
+    if (currentReg.instances[resolvedId]) {
+      await this.store.mutateRegistry(reg => {
+        const inst = reg.instances[resolvedId]
+        const instl = reg.installations[inst.installationId]
+        if (instl) {
+          if (dshResult.installDir) instl.installDir = dshResult.installDir
+          if (dshResult.executablePath) instl.executablePath = dshResult.executablePath
+          if (dshResult.cliPath) instl.cliPath = dshResult.cliPath
+          if (dshResult.version) {
+            instl.version = dshResult.version
+            if (!instl.healthyVersions.includes(dshResult.version)) instl.healthyVersions.push(dshResult.version)
+          }
+        }
+        if (resolvedMode === 'web') {
+          inst.launchConfig.host = host
+          inst.launchConfig.port = port
+        }
+        inst.runtimeMeta.lastKnownVersion = dshResult.version || inst.runtimeMeta.lastKnownVersion
+        return reg
+      })
+      const resolved = await this.resolveTargetInstance(resolvedId, { requireExplicitWhenMultiple: false })
+      registered = { ok: true, instance: resolved.instance, installation: resolved.installation, profile: resolved.profile, updatedExisting: true }
+    } else {
+      registered = await this.registerInstance({
+        id: resolvedId,
+        displayName: resolvedDisplayName,
+        mode: resolvedMode,
+        source: dshResult.reusedExisting ? 'adopted' : 'managed',
+        profileName: resolvedProfile,
+        dshHome: resolvedDshHome,
+        installDir: dshResult.installDir ?? resolvedInstallDir,
+        executablePath: dshResult.executablePath ?? null,
+        cliPath: dshResult.cliPath ?? dshResult.executablePath ?? null,
+        version: dshResult.version || 'unknown',
+        host,
+        port,
+      })
+    }
+    steps.push({ step: 'register_instance', status: 'ok', instanceId: registered.instance.id, updatedExisting: Boolean(registered.updatedExisting) })
+
+    // Step 4: Install @xiaoxing/gateway into the profile via official DSH plugin CLI
+    let gatewayResult = null
+    if (!skipGateway) {
+      const pluginManifestPath = manifestPath && (manifestHasGateway || !gatewaySpec) ? manifestPath : undefined
+      gatewayResult = await this.manageXiaoxingPlugin({
+        action: 'install',
+        packageName: '@xiaoxing/gateway',
+        spec: resolvedGatewaySpec,
+        instanceId: registered.instance.id,
+        manifestPath: pluginManifestPath,
+        offlineDir,
+        dryRun: false,
+      })
+      steps.push({
+        step: 'install_gateway',
+        status: gatewayResult.ok ? 'ok' : 'error',
+        spec: resolvedGatewaySpec,
+        result: gatewayResult,
+      })
+      if (!gatewayResult.ok) {
+        return {
+          ok: false,
+          code: gatewayResult.code || 'GATEWAY_INSTALL_FAILED',
+          message: gatewayResult.message || 'DSH installed, but installing @xiaoxing/gateway failed.',
+          steps,
+          instance: registered.instance,
+          installation: registered.installation,
+          profile: registered.profile,
+          gateway: gatewayResult,
+        }
+      }
+    }
+
+    // Step 5: Optional immediate start
+    let startResult = null
+    let liveStatus = null
+    if (start) {
+      startResult = await this.startInstance(registered.instance.id, { dryRun: false })
+      steps.push({ step: 'start_instance', status: startResult.ok ? 'ok' : 'error', pid: startResult.pid ?? null, logFile: startResult.logFile ?? null })
+      if (!startResult.ok) {
+        return {
+          ok: false,
+          code: startResult.code || 'START_FAILED',
+          message: startResult.message || 'Setup finished, but starting the instance failed.',
+          steps,
+          instance: registered.instance,
+          installation: registered.installation,
+          profile: registered.profile,
+          gateway: gatewayResult,
+          started: startResult,
+        }
+      }
+      liveStatus = await this.getStatus(registered.instance.id)
+      if (resolvedMode === 'web' && startResult?.pid) {
+        const deadline = Date.now() + 8000
+        while (
+          Date.now() < deadline
+          && liveStatus?.status?.processState === 'running'
+          && liveStatus?.status?.healthState !== 'healthy'
+        ) {
+          await new Promise(resolveWait => setTimeout(resolveWait, 400))
+          liveStatus = await this.getStatus(registered.instance.id)
+        }
+      }
+    }
+
+    const nextSteps = []
+    if (!start) {
+      nextSteps.push(`Start instance: xiaoxing start --instance ${registered.instance.id}`)
+    } else if (startResult?.logFile) {
+      nextSteps.push(`Inspect launch URL & token in log: ${startResult.logFile}`)
+    }
+    nextSteps.push(`Check health: xiaoxing status --instance ${registered.instance.id}`)
+    nextSteps.push(`Run diagnostics: xiaoxing doctor check --full --instance ${registered.instance.id}`)
+
+    return {
+      ok: true,
+      dryRun: false,
+      mode: resolvedMode,
+      steps,
+      instance: liveStatus?.instance ?? registered.instance,
+      installation: registered.installation,
+      profile: registered.profile,
+      gateway: gatewayResult,
+      started: startResult,
+      status: liveStatus?.status ?? null,
+      nextSteps,
+    }
   }
 
   // --- Xiaoxing Suite Plugin Operations (Strictly `@xiaoxing/*` via official DSH CLI) ---

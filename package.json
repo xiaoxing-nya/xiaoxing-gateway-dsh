@@ -31,6 +31,8 @@
   "files": [
     "index.js",
     "client.js",
+    "install.sh",
+    "install.ps1",
     "lib",
     "deploy",
     "cordis.patch.yml",
