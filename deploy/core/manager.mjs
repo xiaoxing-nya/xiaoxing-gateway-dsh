@@ -29,6 +29,7 @@ import {
   findXiaoxingCatalogEntry,
   loadReleaseManifest,
   resolveDshChannelTarget,
+  resolveGitHubTarballSpec,
   resolveOfflineArtifact,
   resolvePluginSelection,
 } from './release.mjs'
@@ -38,7 +39,7 @@ import { createScopedSnapshot, detectInterruptedTransactions, recoverInterrupted
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 const RUNNER_SCRIPT = join(CURRENT_DIR, 'runner.mjs')
 const REPO_ROOT_CANDIDATE = resolve(CURRENT_DIR, '..', '..')
-export const DEFAULT_GATEWAY_GIT_SPEC = 'github:xiaoxing-nya/xiaoxing-gateway-dsh'
+export const DEFAULT_GATEWAY_GIT_SPEC = 'https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/refs/heads/main.tar.gz'
 /** Scoped non-user-data profile configuration files eligible for backups & transactional rollback. */
 export const PROFILE_CONFIG_SNAPSHOT_PATHS = Object.freeze([
   'package.json',
@@ -82,6 +83,7 @@ export class GatewayManager {
     this.platform = options.platformAdapter ?? createPlatformAdapter()
     this.httpProbe = options.httpProbe ?? probeHttpEndpoint
     this.spawnRunner = options.spawnRunner ?? defaultSpawnDetachedRunner
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
   }
 
   async init() {
@@ -1017,6 +1019,7 @@ export class GatewayManager {
         packageSpec: manifestArtifact?.resolvedPath ?? manifestArtifact?.package ?? null,
         registry,
         dryRun,
+        fetchImpl: this.fetchImpl,
       })
     } else {
       const existingDesktop = (await this.platform.detectExistingInstallations()).find(i => i.kind === 'desktop')
@@ -1386,7 +1389,15 @@ export class GatewayManager {
           return applyHook({ action, packageName, resolvedSpec, instance, installation, profile, tx })
         }
         if (action === 'install' || action === 'update' || action === 'rollback') {
-          const cliRes = await this.platform.runDshPluginCli(installation, profile, ['add', resolvedSpec], { dryRun })
+          let installSpec = resolvedSpec
+          if (!dryRun) {
+            const resolvedGh = await resolveGitHubTarballSpec(resolvedSpec, {
+              fetchImpl: this.fetchImpl,
+              refreshPinned: action === 'update',
+            })
+            installSpec = resolvedGh.spec
+          }
+          const cliRes = await this.platform.runDshPluginCli(installation, profile, ['add', installSpec], { dryRun })
           if (!cliRes.ok) throw makeError('PLUGIN_CLI_FAILED', cliRes.message ?? `dsh plugin add failed (exit ${cliRes.exitCode})`)
           if (!dryRun) {
             await this.store.mutateRegistry(reg => {
@@ -1394,14 +1405,14 @@ export class GatewayManager {
               if (prof) {
                 if (!prof.managedPlugins || typeof prof.managedPlugins !== 'object') prof.managedPlugins = {}
                 prof.managedPlugins[packageName] = {
-                  spec: resolvedSpec,
+                  spec: installSpec,
                   updatedAt: new Date().toISOString(),
                 }
               }
               return reg
             }).catch(() => {})
           }
-          return { action, packageName, spec: resolvedSpec, cliResult: cliRes }
+          return { action, packageName, spec: installSpec, cliResult: cliRes }
         }
         if (action === 'uninstall') {
           const cliRes = await this.platform.runDshPluginCli(installation, profile, ['remove', packageName], { dryRun })
@@ -1486,6 +1497,7 @@ export class GatewayManager {
     }
 
     const updated = []
+    const upToDate = []
     const failed = []
     for (const [pkgName, depSpec] of discovered.entries()) {
       let spec = pluginSpecs?.[pkgName]
@@ -1505,6 +1517,20 @@ export class GatewayManager {
         spec = await this.resolveSuitePluginSpec(pkgName)
       }
 
+      // Resolve GitHub specs to immutable HTTPS commit tarballs over pure HTTPS (no git binary).
+      // If the exact immutable commit tarball is already installed in package.json, skip reinstall instantly!
+      if (!manifestPath) {
+        const ghResolved = await resolveGitHubTarballSpec(spec, {
+          fetchImpl: this.fetchImpl,
+          refreshPinned: true,
+        })
+        spec = ghResolved.spec
+        if (ghResolved.immutable && typeof depSpec === 'string' && depSpec.trim() === ghResolved.spec) {
+          upToDate.push({ packageName: pkgName, spec: ghResolved.spec, sha: ghResolved.sha })
+          continue
+        }
+      }
+
       try {
         const txRes = await this.manageXiaoxingPlugin({
           action: 'update',
@@ -1516,7 +1542,7 @@ export class GatewayManager {
           dryRun,
         })
         if (txRes.ok) {
-          updated.push({ packageName: pkgName, spec, dryRun, txId: txRes.txId ?? null })
+          updated.push({ packageName: pkgName, spec: txRes.result?.spec ?? spec, dryRun, txId: txRes.txId ?? null })
         } else {
           const failItem = { packageName: pkgName, spec, code: txRes.code ?? 'PLUGIN_UPDATE_FAILED', message: txRes.message ?? 'Update failed' }
           failed.push(failItem)
@@ -1540,7 +1566,7 @@ export class GatewayManager {
         category: 'plugin',
         instanceId: instance.id,
         action: 'update_all_plugins',
-        message: `Xiaoxing plugin update (${reason}): ${updated.length} succeeded, ${failed.length} failed.`,
+        message: `Xiaoxing plugin update (${reason}): ${updated.length} updated, ${upToDate.length} up-to-date, ${failed.length} failed.`,
       }).catch(() => {})
     }
 
@@ -1551,6 +1577,7 @@ export class GatewayManager {
       instanceId: instance.id,
       reason,
       updated,
+      upToDate,
       failed,
     }
   }

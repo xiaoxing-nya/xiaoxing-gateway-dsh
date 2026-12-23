@@ -48,7 +48,9 @@ export const XIAOXING_SUITE_CATALOG = Object.freeze([
   Object.freeze({
     id: 'gateway',
     packageName: '@xiaoxing/gateway',
-    defaultSpec: 'github:xiaoxing-nya/xiaoxing-gateway-dsh',
+    githubRepo: 'xiaoxing-nya/xiaoxing-gateway-dsh',
+    defaultBranch: 'main',
+    defaultSpec: 'https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/refs/heads/main.tar.gz',
     enginesDsh: '^0.3.0-rc.4',
     title: Object.freeze({ en: 'Xiaoxing Gateway', zh: '小星网关' }),
     description: Object.freeze({
@@ -59,7 +61,9 @@ export const XIAOXING_SUITE_CATALOG = Object.freeze([
   Object.freeze({
     id: 'persona-manager',
     packageName: '@xiaoxing/persona-manager',
-    defaultSpec: 'github:xiaoxing-nya/persona-manager',
+    githubRepo: 'xiaoxing-nya/persona-manager',
+    defaultBranch: 'main',
+    defaultSpec: 'https://github.com/xiaoxing-nya/persona-manager/archive/refs/heads/main.tar.gz',
     enginesDsh: '^0.3.0-rc.4',
     title: Object.freeze({ en: 'Xiaoxing Persona Manager', zh: '小星人格管理' }),
     description: Object.freeze({
@@ -70,7 +74,9 @@ export const XIAOXING_SUITE_CATALOG = Object.freeze([
   Object.freeze({
     id: 'api-provider-manager',
     packageName: '@xiaoxing/api-provider-manager',
-    defaultSpec: 'github:xiaoxing-nya/api-provider-manager',
+    githubRepo: 'xiaoxing-nya/api-provider-manager',
+    defaultBranch: 'main',
+    defaultSpec: 'https://github.com/xiaoxing-nya/api-provider-manager/archive/refs/heads/main.tar.gz',
     enginesDsh: '^0.3.0-rc.4',
     title: Object.freeze({ en: 'Xiaoxing API Provider Manager', zh: '小星第三方 API 管理' }),
     description: Object.freeze({
@@ -238,6 +244,169 @@ export async function fetchNpmDshDistTags({ registry, fetchImpl = globalThis.fet
     return null
   } finally {
     clearTimeout(timer)
+  }
+}
+
+const HEX_SHA_40 = /^[0-9a-f]{40}$/iu
+
+/**
+ * Parse a GitHub shorthand (`github:owner/repo[#ref]`), repository URL, or GitHub
+ * archive tarball URL into `{ owner, repo, ref, pinnedSha }`.
+ * Returns `null` for non-GitHub specs (local paths, npm registry specs, other hosts).
+ * @param {string} rawSpec
+ */
+export function parseGitHubSpec(rawSpec) {
+  if (typeof rawSpec !== 'string') return null
+  const spec = rawSpec.trim()
+  if (!spec) return null
+
+  // github:owner/repo[#ref]
+  const shortMatch = /^github:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:#([^&\s]+))?$/iu.exec(spec)
+  if (shortMatch) {
+    const ref = shortMatch[3] || 'main'
+    return {
+      owner: shortMatch[1],
+      repo: shortMatch[2],
+      ref,
+      pinnedSha: HEX_SHA_40.test(ref) ? ref.toLowerCase() : null,
+    }
+  }
+
+  // https://github.com/owner/repo/archive/refs/heads/<branch>.tar.gz
+  const branchArchive = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/archive\/refs\/heads\/([^/]+)\.tar\.gz$/iu.exec(spec)
+  if (branchArchive) {
+    return {
+      owner: branchArchive[1],
+      repo: branchArchive[2],
+      ref: branchArchive[3],
+      pinnedSha: null,
+    }
+  }
+
+  // https://github.com/owner/repo/archive/refs/tags/<tag>.tar.gz
+  const tagArchive = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/archive\/refs\/tags\/([^/]+)\.tar\.gz$/iu.exec(spec)
+  if (tagArchive) {
+    return {
+      owner: tagArchive[1],
+      repo: tagArchive[2],
+      ref: tagArchive[3],
+      pinnedSha: null,
+      isTag: true,
+    }
+  }
+
+  // https://github.com/owner/repo/archive/<40-hex-sha>.tar.gz
+  const shaArchive = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/archive\/([0-9a-f]{40})\.tar\.gz$/iu.exec(spec)
+  if (shaArchive) {
+    return {
+      owner: shaArchive[1],
+      repo: shaArchive[2],
+      ref: 'main',
+      pinnedSha: shaArchive[3].toLowerCase(),
+    }
+  }
+
+  // https://github.com/owner/repo[.git][#ref]
+  const repoUrl = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:#([^&\s]+))?$/iu.exec(spec)
+  if (repoUrl) {
+    const ref = repoUrl[3] || 'main'
+    return {
+      owner: repoUrl[1],
+      repo: repoUrl[2],
+      ref,
+      pinnedSha: HEX_SHA_40.test(ref) ? ref.toLowerCase() : null,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Resolve a GitHub branch/tag SHA over pure HTTPS Smart HTTP (`info/refs?service=git-upload-pack`).
+ * Requires ZERO `git` binary and does NOT consume GitHub REST API rate limits.
+ * @param {string} owner
+ * @param {string} repo
+ * @param {{ ref?: string, fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
+ * @returns {Promise<string | null>}
+ */
+export async function fetchGitHubRefSha(owner, repo, { ref = 'main', fetchImpl = globalThis.fetch, timeoutMs = 4000 } = {}) {
+  if (typeof fetchImpl !== 'function') return null
+  const url = `https://github.com/${owner}/${repo}.git/info/refs?service=git-upload-pack`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetchImpl(url, { signal: controller.signal })
+    if (!res?.ok) return null
+    const body = await res.text()
+    const escaped = ref.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    const headPattern = new RegExp(`([0-9a-f]{40})\\s+refs/heads/${escaped}(?:\\s|\\0|$)`, 'iu')
+    const headMatch = headPattern.exec(body)
+    if (headMatch?.[1]) return headMatch[1].toLowerCase()
+    const tagPattern = new RegExp(`([0-9a-f]{40})\\s+refs/tags/${escaped}(?:\\^\\{\\})?(?:\\s|\\0|$)`, 'iu')
+    const tagMatch = tagPattern.exec(body)
+    if (tagMatch?.[1]) return tagMatch[1].toLowerCase()
+    if (ref === 'HEAD' || ref === 'main') {
+      const fallbackHead = /([0-9a-f]{40})\s+HEAD(?:\s|\0|$)/iu.exec(body)
+      if (fallbackHead?.[1]) return fallbackHead[1].toLowerCase()
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Convert a GitHub plugin spec (`github:owner/repo`, repo URL, or GitHub archive URL)
+ * into a git-free HTTPS `.tar.gz` URL accepted by both `dsh plugin add` and `pnpm add`
+ * without spawning `git` or triggering `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`.
+ *
+ * When `resolveLatestSha` is true (default), resolves the target ref to an immutable
+ * `https://github.com/<owner>/<repo>/archive/<sha>.tar.gz` URL over pure HTTPS so
+ * subsequent updates detect new commits cleanly and skip no-op reinstalls instantly.
+ *
+ * @param {string} rawSpec
+ * @param {{ resolveLatestSha?: boolean, refreshPinned?: boolean, fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
+ */
+export async function resolveGitHubTarballSpec(rawSpec, {
+  resolveLatestSha = true,
+  refreshPinned = false,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 4000,
+} = {}) {
+  const parsed = parseGitHubSpec(rawSpec)
+  if (!parsed) {
+    return { spec: rawSpec, isGitHub: false, immutable: false, sha: null }
+  }
+  const { owner, repo, ref, pinnedSha, isTag } = parsed
+  if (pinnedSha && !refreshPinned) {
+    return {
+      spec: `https://github.com/${owner}/${repo}/archive/${pinnedSha}.tar.gz`,
+      isGitHub: true,
+      immutable: true,
+      sha: pinnedSha,
+    }
+  }
+  if (resolveLatestSha) {
+    const sha = await fetchGitHubRefSha(owner, repo, { ref, fetchImpl, timeoutMs })
+    if (sha) {
+      return {
+        spec: `https://github.com/${owner}/${repo}/archive/${sha}.tar.gz`,
+        isGitHub: true,
+        immutable: true,
+        sha,
+      }
+    }
+  }
+  const fallbackUrl = isTag
+    ? `https://github.com/${owner}/${repo}/archive/refs/tags/${ref}.tar.gz`
+    : `https://github.com/${owner}/${repo}/archive/refs/heads/${ref}.tar.gz`
+  return {
+    spec: fallbackUrl,
+    isGitHub: true,
+    immutable: false,
+    sha: null,
   }
 }
 

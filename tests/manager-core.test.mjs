@@ -18,7 +18,9 @@ import {
   checkDshCompatibility,
   checkNodeCompatibility,
   parseDesktopFeedYaml,
+  parseGitHubSpec,
   resolveDshChannelTarget,
+  resolveGitHubTarballSpec,
   resolvePluginSelection,
   verifyArtifactChecksum,
 } from '../deploy/core/release.mjs'
@@ -711,6 +713,28 @@ test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-block
     const dshWebCalls = []
     const pluginCliCalls = []
     let failPluginCli = false
+    let currentSha = '1111111111111111111111111111111111111111'
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => `003f${currentSha} refs/heads/main\n`,
+    })
+
+    // 2b. Verify pure-HTTPS GitHub tarball resolution (zero git dependency) + offline fallback
+    assert.deepEqual(parseGitHubSpec('github:xiaoxing-nya/xiaoxing-gateway-dsh'), {
+      owner: 'xiaoxing-nya',
+      repo: 'xiaoxing-gateway-dsh',
+      ref: 'main',
+      pinnedSha: null,
+    })
+    const resolvedSha = await resolveGitHubTarballSpec('github:xiaoxing-nya/xiaoxing-gateway-dsh', { fetchImpl: mockFetch })
+    assert.equal(resolvedSha.immutable, true)
+    assert.equal(resolvedSha.spec, `https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/${currentSha}.tar.gz`)
+    const resolvedOffline = await resolveGitHubTarballSpec('github:xiaoxing-nya/xiaoxing-gateway-dsh', {
+      fetchImpl: async () => { throw new Error('offline') },
+    })
+    assert.equal(resolvedOffline.immutable, false)
+    assert.equal(resolvedOffline.spec, 'https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/refs/heads/main.tar.gz')
 
     const fakePlatform = createFakePlatform({
       platform: 'linux',
@@ -731,9 +755,9 @@ test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-block
           await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({
             name: prof.name,
             dependencies: {
-              '@xiaoxing/gateway': 'github:xiaoxing-nya/xiaoxing-gateway-dsh',
-              '@xiaoxing/persona-manager': 'github:xiaoxing-nya/persona-manager',
-              '@xiaoxing/api-provider-manager': 'github:xiaoxing-nya/api-provider-manager',
+              '@xiaoxing/gateway': `https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/${currentSha}.tar.gz`,
+              '@xiaoxing/persona-manager': `https://github.com/xiaoxing-nya/persona-manager/archive/${currentSha}.tar.gz`,
+              '@xiaoxing/api-provider-manager': `https://github.com/xiaoxing-nya/api-provider-manager/archive/${currentSha}.tar.gz`,
               '@thirdparty/other-plugin': '1.0.0',
             },
           }, null, 2) + '\n')
@@ -746,12 +770,14 @@ test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-block
       stateDir,
       platformAdapter: fakePlatform,
       httpProbe: async () => ({ reachable: true, statusCode: 401, latencyMs: 5 }),
+      fetchImpl: mockFetch,
     })
 
     const setupRes = await mgr.bootstrapSetup({
       mode: 'web',
       channel: 'dev',
       plugins: 'full',
+      gatewaySpec: 'github:xiaoxing-nya/xiaoxing-gateway-dsh',
       autoUpdatePlugins: true,
       dshHome,
       start: false,
@@ -762,10 +788,22 @@ test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-block
     assert.equal(setupRes.installation.channel, 'dev')
     assert.equal(setupRes.installation.version, '0.3.0-rc.5')
     assert.equal(pluginCliCalls.length, 3, 'all 3 Xiaoxing plugins must be installed')
+    assert.ok(pluginCliCalls.every(c => /^https:\/\/github\.com\/xiaoxing-nya\/.+\/archive\/1111111111111111111111111111111111111111\.tar\.gz$/u.test(c.args[1])), 'must install via git-free HTTPS immutable tarballs')
     assert.deepEqual(setupRes.plugins.map(p => p.packageName), ['@xiaoxing/gateway', '@xiaoxing/persona-manager', '@xiaoxing/api-provider-manager'])
     assert.equal((await mgr.store.readSettings()).autoUpgradePlugins, true)
 
-    // 4. startInstance triggers pre-start auto-update of ONLY @xiaoxing/* plugins before spawning DSH
+    // 4a. When installed immutable commit SHA already matches remote HEAD, pre-start check skips reinstall instantly
+    pluginCliCalls.length = 0
+    const startedUpToDate = await mgr.startInstance('web-main', { dryRun: false })
+    assert.equal(startedUpToDate.ok, true)
+    assert.equal(startedUpToDate.preStartPluginUpdate.ok, true)
+    assert.equal(startedUpToDate.preStartPluginUpdate.upToDate.length, 3)
+    assert.equal(startedUpToDate.preStartPluginUpdate.updated.length, 0)
+    assert.equal(pluginCliCalls.length, 0, 'already up-to-date immutable SHA must skip dsh plugin add')
+
+    // 4b. When remote HEAD advances to a new SHA, startInstance updates ONLY @xiaoxing/* plugins before spawning DSH
+    await mgr.stopInstance('web-main', { dryRun: false })
+    currentSha = '2222222222222222222222222222222222222222'
     pluginCliCalls.length = 0
     const startedOk = await mgr.startInstance('web-main', { dryRun: false })
     assert.equal(startedOk.ok, true)
@@ -776,6 +814,7 @@ test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-block
 
     // 5. Offline failure during pre-start auto-update must NOT block DSH startup
     await mgr.stopInstance('web-main', { dryRun: false })
+    currentSha = '3333333333333333333333333333333333333333'
     pluginCliCalls.length = 0
     failPluginCli = true
     const startedOffline = await mgr.startInstance('web-main', { dryRun: false })
@@ -796,6 +835,29 @@ test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-block
     const skippedRes = await mgr.updateInstalledXiaoxingPlugins('web-main', { ifEnabledOnly: true })
     assert.equal(skippedRes.ok, true)
     assert.equal(skippedRes.skipped, true)
+
+    // 7. Real platform.installDshWeb reuses already-installed matching DSH Web CLI + pnpm without running npm install
+    const reuseDir = join(dir, 'reuse-web')
+    const reuseBin = join(reuseDir, 'node_modules', '.bin')
+    const reuseDshPkg = join(reuseDir, 'node_modules', '@deepseek-ai', 'dsh')
+    await mkdir(reuseBin, { recursive: true })
+    await mkdir(reuseDshPkg, { recursive: true })
+    const realPlat = createPlatformAdapter()
+    await writeFile(join(reuseBin, process.platform === 'win32' ? 'dsh.cmd' : 'dsh'), 'echo dsh\n')
+    await writeFile(join(reuseBin, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'), 'echo pnpm\n')
+    await writeFile(join(reuseDshPkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.5' }))
+    const reusedRes = await realPlat.installDshWeb({
+      installDir: reuseDir,
+      version: 'next',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ latest: '0.3.0-rc.4', next: '0.3.0-rc.5' }),
+      }),
+    })
+    assert.equal(reusedRes.ok, true)
+    assert.equal(reusedRes.reusedExisting, true)
+    assert.equal(reusedRes.version, '0.3.0-rc.5')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

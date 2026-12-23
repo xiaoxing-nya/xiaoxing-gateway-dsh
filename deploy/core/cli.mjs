@@ -502,9 +502,10 @@ function formatHumanSummary(cmd, sub, data) {
       return `Plugin update-all skipped: ${data.reason ?? 'nothing to update'}`
     }
     const lines = [
-      `Xiaoxing Plugin Update (${data.dryRun ? 'dry-run' : 'live'}): ${data.updated?.length ?? 0} succeeded, ${data.failed?.length ?? 0} failed`,
+      `Xiaoxing Plugin Update (${data.dryRun ? 'dry-run' : 'live'}): ${data.updated?.length ?? 0} updated, ${data.upToDate?.length ?? 0} up-to-date, ${data.failed?.length ?? 0} failed`,
     ]
     for (const u of data.updated ?? []) lines.push(`- [OK] ${u.packageName} (${u.spec})`)
+    for (const cur of data.upToDate ?? []) lines.push(`- [UP-TO-DATE] ${cur.packageName} (${cur.sha ? cur.sha.slice(0, 8) : cur.spec})`)
     for (const f of data.failed ?? []) lines.push(`- [FAIL] ${f.packageName}: ${f.message}`)
     return lines.join('\n')
   }

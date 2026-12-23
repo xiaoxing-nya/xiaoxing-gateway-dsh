@@ -21,7 +21,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { isPidAlive, pathExists, readJsonSafe } from './fs-atomic.mjs'
-import { fetchDesktopFeedRelease, verifyArtifactChecksum } from './release.mjs'
+import { fetchDesktopFeedRelease, fetchNpmDshDistTags, verifyArtifactChecksum } from './release.mjs'
 
 /**
  * Known official Desktop feed URLs verified from actual installations.
@@ -1042,7 +1042,9 @@ export function createPlatformAdapter(overrides = {}) {
       packageSpec = null,
       registry = null,
       ensurePnpm = true,
+      forceReinstall = false,
       dryRun = false,
+      fetchImpl = globalThis.fetch,
     } = {}) {
       const targetDir = resolve(installDir)
       const binName = platform === 'win32' ? 'dsh.cmd' : 'dsh'
@@ -1056,9 +1058,38 @@ export function createPlatformAdapter(overrides = {}) {
         && packageSpec.trim()
         && (existsSync(packageSpec) || /\.(tgz|tar\.gz)$/iu.test(packageSpec.trim())),
       )
+      const pnpmBin = join(targetDir, 'node_modules', '.bin', platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
       if (ensurePnpm && !isLocalArtifact) {
-        const pnpmBin = join(targetDir, 'node_modules', '.bin', platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
         if (!existsSync(pnpmBin)) packages.push('pnpm@10')
+      }
+
+      // Fast reuse when the exact requested DSH Web CLI (+ pnpm) is already installed in `targetDir`
+      // so re-running setup after a partial failure or plugin change skips redundant multi-minute npm installs.
+      if (!dryRun && !forceReinstall && !isLocalArtifact && !packageSpec && await pathExists(executablePath)) {
+        const existingPkg = await readJsonSafe(join(targetDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+        const installedVer = existingPkg.exists && !existingPkg.error && typeof existingPkg.value?.version === 'string'
+          ? existingPkg.value.version.trim()
+          : null
+        const pnpmReady = !ensurePnpm || existsSync(pnpmBin)
+        if (installedVer && pnpmReady) {
+          let matchesTarget = installedVer === version
+          if (!matchesTarget && (version === 'latest' || version === 'next' || version === 'alpha')) {
+            const tags = await fetchNpmDshDistTags({ registry, fetchImpl }).catch(() => null)
+            if (tags?.[version] && tags[version] === installedVer) {
+              matchesTarget = true
+            }
+          }
+          if (matchesTarget) {
+            return {
+              ok: true,
+              reusedExisting: true,
+              installDir: targetDir,
+              executablePath,
+              cliPath: executablePath,
+              version: installedVer,
+            }
+          }
+        }
       }
       const npmCmd = platform === 'win32' ? 'npm.cmd' : 'npm'
       const npmArgs = ['install', '--no-audit', '--no-fund', '--prefix', targetDir]

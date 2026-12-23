@@ -9,7 +9,7 @@
 ### 方式 A：已有 DSH，直接安装 `@xiaoxing/gateway` 插件（无需克隆仓库）
 
 ```bash
-dsh plugin add github:xiaoxing-nya/xiaoxing-gateway-dsh
+dsh plugin add https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/refs/heads/main.tar.gz
 ```
 
 ### 方式 B：空机器从 0 一键部署（免手工 `git clone`）

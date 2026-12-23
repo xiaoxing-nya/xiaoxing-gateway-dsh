@@ -14,5 +14,6 @@
   - 配置快照与 `engines.dsh` 校验：首次安装跳过空 0 文件预装快照，并在 `setup` 完成后落盘真实基线快照；`SuitePluginCoordinator` 从已安装插件 `package.json` 读取实际 `engines.dsh` 声明并在 UI 与诊断中展示。
   - 前端五页双语与诊断体验：补全中文/英文全部状态枚举、原因文案、自启动说明、`Search` 标签与 `/xstatus`/`/xcommands` 多语描述，诊断页展开全部已执行检查项（`checks[]`），并优化 390px 窄屏卡片与表单换行。
 - 升级 `install.sh` / `install.ps1` 初次使用默认交互流程：无参数运行不再只输出帮助说明，而是自动切入交互式安装向导（Unix 经 `main "$@"` 与 `/dev/tty` 重接终端，CI/无终端或 `XIAOXING_CLI_ONLY=1` 安全降级不阻塞）；向导依次引导选择部署形态、DSH 正式版（`stable` -> `latest`/`stable.yml`）或开发版（`dev` -> `next`/`nightly.yml`）、小星三件套组合（`@xiaoxing/gateway` / `@xiaoxing/persona-manager` / `@xiaoxing/api-provider-manager`）及是否开启「实例启动前自动更新插件」（无常驻进程，带快照与离线容错，支持 `xiaoxing plugin update-all` 与前端设置页开关）。
+- 修复无 `git` 机器（如全新 Fedora / 精简容器 / Windows）安装小星插件报 `spawn git ENOENT` 与 `pnpm` git `prepare` 脚本拦截问题：小星三件套全面改为纯 HTTPS GitHub `.tar.gz` 归档安装，并经 Smart HTTP（`info/refs`）自动解析为不可变 `<commit-sha>.tar.gz`（零 `git` 依赖、无 GitHub API 限流，且启动前自动更新在 SHA 未变化时毫秒级跳过重装）；同时优化 `installDshWeb` 复用已匹配的本机 DSH Web 安装，避免重跑向导时重复耗时 `npm install`。
 - 实现当前实例 Host Remote 服务（`xiaoxingGateway`，20 个方法）与 `设置 → 小星网关` Client 设置页（EN/ZH 双语、DSH 原生主题令牌、严格单实例与只读 DSH 版本边界）。
 - 完成 5 套 23 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 Windows 与 CNB Debian 13 Linux 空白环境中完成实机验收（详见 `docs/acceptance-matrix.md`）。

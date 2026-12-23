@@ -255,6 +255,11 @@ test('Interactive setup wizard guides DSH channel, Xiaoxing plugin suite, and pr
       stateDir,
       platformAdapter: platform,
       httpProbe: async () => ({ reachable: true, statusCode: 401, latencyMs: 5 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => '003faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n',
+      }),
     })
 
     // Scenario 1: Linux auto-selects web -> choose dev channel (2), full 3-plugin suite (1), enable auto-update (y), port 3580, start now (Y), confirm (Y)
