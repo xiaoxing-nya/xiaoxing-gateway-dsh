@@ -240,7 +240,15 @@ test('Interactive setup wizard guides DSH channel, Xiaoxing plugin suite, and pr
       async runDshPluginCli(_instl, prof, args) {
         installedSpecs.push(args[1])
         await mkdir(prof.profileDir, { recursive: true })
-        await writeFile(join(prof.profileDir, 'package.json'), '{"name":"web","dependencies":{"@xiaoxing/gateway":"0.1.0"}}\n')
+        let deps = {}
+        try {
+          deps = JSON.parse(await readFile(join(prof.profileDir, 'package.json'), 'utf8')).dependencies ?? {}
+        } catch {}
+        const spec = String(args[1] ?? '')
+        if (spec.includes('persona-manager')) deps['@xiaoxing/persona-manager'] = spec
+        else if (spec.includes('api-provider-manager')) deps['@xiaoxing/api-provider-manager'] = spec
+        else deps['@xiaoxing/gateway'] = spec
+        await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({ name: 'web', dependencies: deps }) + '\n')
         return { ok: true, exitCode: 0 }
       },
       async startInstance() {

@@ -295,7 +295,9 @@ export async function detectInterruptedTransactions(store) {
   const interrupted = []
   for (const tx of all) {
     if (tx.status !== 'in_progress') continue
-    const alive = Number.isInteger(tx.holderPid) && tx.holderPid !== process.pid && isPidAlive(tx.holderPid)
+    // A transaction held by this live process is actively running, never a dead/power-lost interruption!
+    if (tx.holderPid === process.pid) continue
+    const alive = Number.isInteger(tx.holderPid) && isPidAlive(tx.holderPid)
     if (!alive) {
       interrupted.push(tx)
     }

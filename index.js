@@ -115,11 +115,42 @@ export function apply(ctx, config = {}) {
     bridge,
     commandsService,
     pluginCoordinator,
+    inspectActiveWork: () => {
+      const agentsSvc = ctx.get?.('agents')
+      if (!agentsSvc || typeof agentsSvc.list !== 'function') {
+        return {
+          canDetect: false,
+          busyCount: null,
+          totalAgents: null,
+          busySessionIds: [],
+          reason: 'DSH agents service is unavailable; cannot confirm whether any agent turn is running.',
+        }
+      }
+      const list = agentsSvc.list() ?? []
+      const running = list.filter(a => a?.status === 'running')
+      return {
+        canDetect: true,
+        busyCount: running.length,
+        totalAgents: list.length,
+        busySessionIds: running.map(a => a?.id).filter(Boolean).slice(0, 10),
+      }
+    },
+    subscribeAgentActivity: typeof ctx.on === 'function'
+      ? listener => {
+        const offStatus = ctx.on('agent/status', listener)
+        const offDisposed = ctx.on('agent/disposed', listener)
+        return () => {
+          try { offStatus?.() } catch {}
+          try { offDisposed?.() } catch {}
+        }
+      }
+      : null,
   })
 
   // Provide both `xiaoxingCommands` (for business plugins) and `xiaoxingGateway` (for Client Remote RPC).
   ctx.effect(() => ctx.provide(COMMANDS_SERVICE_KEY, commandsService), 'xiaoxing-gateway.provide-commands')
   ctx.effect(() => ctx.provide(SERVICE_KEY, gatewayService), 'xiaoxing-gateway.provide-service')
+  ctx.effect(() => () => gatewayService.dispose(), 'xiaoxing-gateway.dispose-service')
 
   // Observe native `commands/change` events safely so conflict & shadow views stay fresh.
   if (typeof ctx.on === 'function') {

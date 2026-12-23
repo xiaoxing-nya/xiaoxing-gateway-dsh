@@ -598,6 +598,9 @@ export async function runDiagnostics(context) {
   // Mark frontend availability cleanly so the UI never offers CLI-only host repairs.
   const annotatedFindings = findings.map(f => ({
     ...f,
+    requiresPrivilege: Boolean(f.requiresPrivilege),
+    requiresRestart: Boolean(f.requiresRestart),
+    nextCommand: defaultNextCommandForFinding(f, instance?.id ?? null),
     allowedForCaller: !(caller === 'frontend' && f.cliOnly),
   }))
 
@@ -671,4 +674,28 @@ export function buildRedactedDiagnosticReport(reportData, options = {}) {
   }, {
     redactPaths: options.redactPaths ?? [],
   })
+}
+function defaultNextCommandForFinding(finding, instanceId) {
+  const instFlag = instanceId ? ` --instance ${instanceId}` : ''
+  if (finding.nextCommand) return finding.nextCommand
+  if (finding.repairActionId) {
+    return `xiaoxing doctor repair ${finding.repairActionId}${instFlag} --dry-run`
+  }
+  if (finding.id === 'DIAG_NODE_VERSION_INCOMPATIBLE') {
+    return 'curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | XIAOXING_CLI_ONLY=1 sh'
+  }
+  if (finding.id?.startsWith('DIAG_PLUGIN_')) {
+    const pkg = finding.evidence?.packageName
+    if (pkg && isXiaoxingPackage(pkg)) {
+      return `xiaoxing plugin rollback ${pkg}${instFlag} --dry-run`
+    }
+    return `xiaoxing doctor check --full${instFlag}`
+  }
+  if (finding.id?.startsWith('DIAG_COMMANDS_')) {
+    return `xiaoxing commands conflicts${instFlag}`
+  }
+  if (finding.id?.startsWith('DIAG_AUTOSTART_')) {
+    return `xiaoxing autostart repair${instFlag} --dry-run`
+  }
+  return `xiaoxing status${instFlag}`
 }

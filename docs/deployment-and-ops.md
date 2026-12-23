@@ -27,6 +27,8 @@
 - **Windows**：`pwsh -File deploy/xiaoxing.ps1 <子命令> [选项]`
 - **Linux / macOS**：`sh deploy/xiaoxing.sh <子命令> [选项]`
 - **交互式安装向导（默认）与从 0 一键部署**：在终端运行 `install.sh` / `install.ps1`（不带参数）或 `xiaoxing setup --interactive` 时，默认进入交互式安装向导，依次引导选择部署形态、DSH 正式版（`stable` -> `latest`/`stable.yml`）或开发版（`dev` -> `next`/`nightly.yml`）、小星三件套插件组合（`full`/`core`/自定义勾选）以及是否开启「实例启动前插件自动更新」。自动化场景可通过 `setup --mode web --channel stable --plugins full [--auto-update-plugins] [--start] [--dry-run]` 或 `XIAOXING_CLI_ONLY=1` 非交互执行；随时可运行 `xiaoxing plugin update-all` 手动批量更新已安装的 `@xiaoxing/*` 插件。
+- **实例解绑与卸载边界**：`instance detach --instance <id> --yes` 仅取消网关纳管（不删 DSH 程序与用户数据，适用于接入外部安装或 Desktop）；`dsh uninstall --instance <id> --yes` 仅针对受管 Web 前缀执行停机、清理所属自启动并删除程序目录（默认保留全部用户数据与共享安装，严格拒绝删除接入的外部安装）。
+- **离线命令管理与插件启禁边界**：离线可通过 `commands enable|disable|rename|aliases|reset|prune` 编辑 Profile 级持久化配置（重启后生效，离线状态始终标为 `unknown`）；DSH 0.3.x 官方 `dsh plugin` CLI 不提供离线启禁命令，网关不篡改 DSH 内部文件，故障时可通过 `plugin uninstall` 或 `backup restore` 安全恢复。
 
 运行时解析顺序：`$env:XIAOXING_NODE` / `XIAOXING_NODE` → 系统 `PATH` 中的 `node` → Desktop 内置可执行文件（仅兜底并配合 `ELECTRON_RUN_AS_NODE=1`）。缺失运行时会退出 `127` 并打印明确引导，不静默失败。
 

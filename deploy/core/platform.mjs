@@ -90,6 +90,10 @@ export function describePlatformCapabilities(env = {}) {
   const hasGraphicalSession = typeof env.hasGraphicalSession === 'boolean'
     ? env.hasGraphicalSession
     : detectGraphicalSession(platform)
+  const rawWinWrapper = env.windowsServiceWrapper !== undefined
+    ? env.windowsServiceWrapper
+    : (process.env.XIAOXING_WINDOWS_SERVICE_WRAPPER || null)
+  const hasWinServiceWrapper = Boolean(typeof rawWinWrapper === 'string' && rawWinWrapper.trim() && (env.windowsServiceWrapper !== undefined || existsSync(rawWinWrapper.trim())))
 
   const desktopFeed = VERIFIED_DESKTOP_FEEDS[`${platform}-${arch}`] ?? {
     verified: false,
@@ -106,13 +110,25 @@ export function describePlatformCapabilities(env = {}) {
       desktopFeed,
       autostart: {
         web: {
-          supportedScopes: ['login', 'boot'],
+          supportedScopes: hasWinServiceWrapper ? ['login', 'boot'] : ['login'],
           loginManager: 'windows-task-scheduler',
-          bootManager: 'windows-service',
+          bootManager: hasWinServiceWrapper ? 'windows-service' : null,
           bootRequiresPrivilege: true,
+          bootRequiresServiceWrapper: true,
+          windowsServiceWrapper: hasWinServiceWrapper ? rawWinWrapper.trim() : null,
+          bootUnavailableReason: hasWinServiceWrapper
+            ? null
+            : 'Windows boot services require a Win32 SCM service wrapper (set XIAOXING_WINDOWS_SERVICE_WRAPPER to WinSW/NSSM) plus Administrator privilege; plain Node.js/dsh.cmd cannot answer Windows SCM directly. Use login Task Scheduler instead.',
           crashRecoveryByScope: {
             login: { supported: false, mechanism: 'none', noteKey: 'win32_web_login', note: 'Windows Task Scheduler logon tasks launch at sign-in without continuous crash-restart supervision.' },
-            boot: { supported: true, mechanism: 'windows-service-recovery', noteKey: 'win32_web_boot', note: 'Windows Service Control Manager supports native failure restart actions (sc failure).' },
+            boot: {
+              supported: hasWinServiceWrapper,
+              mechanism: hasWinServiceWrapper ? 'windows-service-recovery' : 'none',
+              noteKey: 'win32_web_boot',
+              note: hasWinServiceWrapper
+                ? 'Windows Service Control Manager supports native failure restart actions (sc failure).'
+                : 'Unavailable without a Win32 SCM service wrapper (XIAOXING_WINDOWS_SERVICE_WRAPPER).',
+            },
           },
         },
         desktop: {
@@ -226,6 +242,14 @@ function detectElevation(platform) {
   if (platform !== 'win32' && typeof process.getuid === 'function') {
     return process.getuid() === 0
   }
+  if (platform === 'win32') {
+    try {
+      const res = spawnSync('net', ['session'], { encoding: 'utf8', timeout: 2000, windowsHide: true })
+      return res.status === 0
+    } catch {
+      return false
+    }
+  }
   return false
 }
 
@@ -334,12 +358,19 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
   // Windows
   const isBoot = scope === 'boot' && instance.mode === 'web'
   if (isBoot) {
-    const binPath = `"${exe}" ${launchArgs.map(a => `"${a}"`).join(' ')}`.trim()
+    const wrapperPath = typeof process.env.XIAOXING_WINDOWS_SERVICE_WRAPPER === 'string' && process.env.XIAOXING_WINDOWS_SERVICE_WRAPPER.trim()
+      ? process.env.XIAOXING_WINDOWS_SERVICE_WRAPPER.trim()
+      : null
+    const binPath = wrapperPath
+      ? `"${wrapperPath}" "${exe}" ${launchArgs.map(a => `"${a}"`).join(' ')}`.trim()
+      : `"${exe}" ${launchArgs.map(a => `"${a}"`).join(' ')}`.trim()
     return {
       managerKind: 'windows-service',
       unitName,
       targetPath: `Service:${unitName}`,
       requiresPrivilege: true,
+      requiresServiceWrapper: true,
+      serviceWrapperPath: wrapperPath,
       content: binPath,
       commandPreview: crashRecovery
         ? `sc.exe create "${unitName}" binPath= "${binPath}" start= auto && sc.exe failure "${unitName}" reset= 86400 actions= restart/5000/restart/15000/restart/30000`
@@ -348,13 +379,32 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
   }
   const taskName = `\\XiaoxingBot\\${unitName}`
   const taskArgs = launchArgs.join(' ')
+  const launcherPath = join(profile.dshHome, 'xiaoxing', 'gateway', 'autostart', `${unitName}.cmd`)
+  const managedNodeDir = join(profile.dshHome, 'xiaoxing', 'runtime', 'node')
+  const directWin = instance.mode === 'web' ? resolveWindowsDirectLaunch(exe, launchArgs, profile.dshHome) : { command: exe, args: launchArgs }
+  const launchLine = instance.mode === 'web'
+    ? `"${directWin.command}" ${directWin.args.map(a => `"${a}"`).join(' ')}`.trim()
+    : `start "" "${exe}" ${launchArgs.map(a => `"${a}"`).join(' ')}`.trim()
+  const launcherScript = [
+    '@echo off',
+    'setlocal',
+    `set "DSH_HOME=${profile.dshHome}"`,
+    `set "DSH_PROFILE=${profile.name}"`,
+    `set "DSH_PROFILE_DIR=${profile.profileDir}"`,
+    `set "XIAOXING_GATEWAY_INSTANCE_ID=${instance.id}"`,
+    `set "PATH=${dirname(exe)};${managedNodeDir};%PATH%"`,
+    launchLine,
+    '',
+  ].join('\r\n')
   return {
     managerKind: 'windows-task-scheduler',
     unitName: taskName,
     targetPath: `TaskScheduler:${taskName}`,
+    launcherPath,
+    launcherScript,
     requiresPrivilege: false,
-    content: JSON.stringify({ taskName, executable: exe, arguments: taskArgs, dshHome: profile.dshHome }, null, 2),
-    commandPreview: `schtasks /Create /TN "${taskName}" /SC ONLOGON /TR "\\"${exe}\\" ${taskArgs}" /F`,
+    content: JSON.stringify({ taskName, launcherPath, executable: exe, arguments: taskArgs, dshHome: profile.dshHome }, null, 2),
+    commandPreview: `schtasks /Create /TN "${taskName}" /SC ONLOGON /TR "\\"${launcherPath}\\"" /F`,
   }
 }
 
@@ -545,6 +595,18 @@ function resolveDesktopPathsFromAsar(rawPath, platform) {
 export function createPlatformAdapter(overrides = {}) {
   const platform = overrides.platform ?? process.platform
   const arch = overrides.arch ?? process.arch
+  const execCmd = typeof overrides.execCmd === 'function'
+    ? overrides.execCmd
+    : (cmd, args, opts = {}) => spawnSync(cmd, args, {
+      encoding: 'utf8',
+      timeout: 10_000,
+      windowsHide: true,
+      ...opts,
+    })
+  const getUid = typeof overrides.getUid === 'function'
+    ? overrides.getUid
+    : () => (typeof process.getuid === 'function' ? process.getuid() : 0)
+  const windowsServiceWrapper = overrides.windowsServiceWrapper
 
   return {
     platform,
@@ -557,6 +619,7 @@ export function createPlatformAdapter(overrides = {}) {
         isElevated: overrides.isElevated,
         hasGraphicalSession: overrides.hasGraphicalSession,
         systemdRunning: overrides.systemdRunning,
+        windowsServiceWrapper,
       })
     },
 
@@ -682,17 +745,34 @@ export function createPlatformAdapter(overrides = {}) {
     async queryAutostart(instance, installation, profile) {
       const def = renderAutostartDefinition({ instance, installation, profile, platform })
       const exeExists = await pathExists(installation?.executablePath || installation?.cliPath || '')
-      const targetExists = def.targetPath.startsWith('Service:') || def.targetPath.startsWith('TaskScheduler:')
-        ? null
-        : existsSync(def.targetPath)
+      const isLiveWin = platform === 'win32'
+      const isLiveDarwin = platform === 'darwin'
+      const isLiveLinux = platform === 'linux'
 
-      if (platform === 'linux') {
-        const systemdRunning = detectSystemdRunning(platform)
+      if (isLiveLinux) {
+        if (def.managerKind === 'xdg-autostart') {
+          const fileExists = existsSync(def.targetPath)
+          return {
+            configured: Boolean(instance.autostartPolicy?.enabled),
+            managerKind: def.managerKind,
+            unitName: def.unitName,
+            targetPath: def.targetPath,
+            targetPathExists: fileExists,
+            executableExists: exeExists,
+            verifiedLive: true,
+            enabledLive: fileExists,
+            note: 'Verified against XDG autostart desktop file.',
+          }
+        }
+        const systemdRunning = typeof overrides.systemdRunning === 'boolean' ? overrides.systemdRunning : detectSystemdRunning(platform)
+        const targetExists = existsSync(def.targetPath)
         let enabledLive = null
         if (systemdRunning && targetExists) {
           const scopeArgs = def.managerKind === 'systemd-system' ? [] : ['--user']
-          const res = spawnSync('systemctl', [...scopeArgs, 'is-enabled', def.unitName], { encoding: 'utf8', timeout: 3000 })
+          const res = execCmd('systemctl', [...scopeArgs, 'is-enabled', def.unitName], { timeout: 3000 })
           enabledLive = res.status === 0
+        } else if (systemdRunning) {
+          enabledLive = false
         }
         return {
           configured: Boolean(instance.autostartPolicy?.enabled),
@@ -710,6 +790,66 @@ export function createPlatformAdapter(overrides = {}) {
         }
       }
 
+      if (isLiveWin) {
+        if (def.managerKind === 'windows-task-scheduler') {
+          const res = execCmd('schtasks', ['/Query', '/TN', def.unitName, '/FO', 'LIST'], { timeout: 5000 })
+          const exists = !res.error && res.status === 0
+          const launcherExists = def.launcherPath ? existsSync(def.launcherPath) : true
+          return {
+            configured: Boolean(instance.autostartPolicy?.enabled),
+            managerKind: def.managerKind,
+            unitName: def.unitName,
+            targetPath: def.targetPath,
+            launcherPath: def.launcherPath,
+            targetPathExists: exists,
+            launcherExists,
+            executableExists: exeExists,
+            verifiedLive: !res.error,
+            enabledLive: exists,
+            note: exists ? 'Verified against Windows Task Scheduler.' : 'Task Scheduler entry is not registered.',
+          }
+        }
+        if (def.managerKind === 'windows-service') {
+          const res = execCmd('sc.exe', ['query', def.unitName], { timeout: 5000 })
+          const exists = !res.error && res.status === 0
+          return {
+            configured: Boolean(instance.autostartPolicy?.enabled),
+            managerKind: def.managerKind,
+            unitName: def.unitName,
+            targetPath: def.targetPath,
+            targetPathExists: exists,
+            executableExists: exeExists,
+            verifiedLive: !res.error,
+            enabledLive: exists,
+            note: exists ? 'Verified against Windows Service Control Manager.' : 'Windows Service is not registered.',
+          }
+        }
+      }
+
+      if (isLiveDarwin) {
+        const targetExists = existsSync(def.targetPath)
+        const domain = def.managerKind === 'launchd-daemon' ? 'system' : `gui/${getUid()}`
+        const res = execCmd('launchctl', ['print', `${domain}/${def.unitName}`], { timeout: 5000 })
+        const loadedLive = !res.error && res.status === 0
+        return {
+          configured: Boolean(instance.autostartPolicy?.enabled),
+          managerKind: def.managerKind,
+          unitName: def.unitName,
+          targetPath: def.targetPath,
+          targetPathExists: targetExists,
+          executableExists: exeExists,
+          verifiedLive: !res.error,
+          enabledLive: targetExists && loadedLive,
+          loadedLive,
+          note: loadedLive
+            ? `Verified against macOS launchd (${domain}).`
+            : (targetExists ? `Plist exists at ${def.targetPath}, but job is not loaded in launchd (${domain}).` : `macOS launchd job is not registered (${domain}).`),
+        }
+      }
+
+      const targetExists = def.targetPath.startsWith('Service:') || def.targetPath.startsWith('TaskScheduler:')
+        ? null
+        : existsSync(def.targetPath)
       return {
         configured: Boolean(instance.autostartPolicy?.enabled),
         managerKind: def.managerKind,
@@ -718,15 +858,17 @@ export function createPlatformAdapter(overrides = {}) {
         targetPathExists: targetExists,
         executableExists: exeExists,
         verifiedLive: false,
-        note: 'OS-level query uses target host native service tools when executed directly.',
+        note: `Unsupported OS autostart platform: ${platform}.`,
       }
     },
 
     /**
-     * Apply or preview OS autostart registration.
+     * Apply, verify via read-back, or remove OS autostart registration across Linux, Windows, and macOS.
+     * Never writes success if privilege is missing, service manager is offline, or read-back fails.
      */
     async applyAutostart(instance, installation, profile, { enabled, dryRun = true }) {
       const def = renderAutostartDefinition({ instance, installation, profile, platform })
+      const caps = this.getCapabilities()
       if (dryRun) {
         return {
           ok: true,
@@ -736,8 +878,36 @@ export function createPlatformAdapter(overrides = {}) {
           message: `[dry-run] Would ${enabled ? 'register' : 'remove'} ${def.managerKind} (${def.unitName})`,
         }
       }
+
       if (platform === 'linux') {
-        const systemdRunning = detectSystemdRunning(platform)
+        if (def.managerKind === 'xdg-autostart') {
+          if (enabled) {
+            if (!caps.hasGraphicalSession) {
+              return { ok: false, code: 'NO_GRAPHICAL_SESSION', definition: def, message: 'XDG desktop autostart requires a graphical session (DISPLAY/WAYLAND_DISPLAY).' }
+            }
+            await mkdir(dirname(def.targetPath), { recursive: true })
+            await writeFile(def.targetPath, def.content, 'utf8')
+            if (!existsSync(def.targetPath)) {
+              return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `XDG desktop file was not found after write: ${def.targetPath}` }
+            }
+            return { ok: true, enabled: true, verifiedLive: true, definition: def }
+          }
+          await rm(def.targetPath, { force: true })
+          if (existsSync(def.targetPath)) {
+            return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `Failed to remove XDG desktop file: ${def.targetPath}` }
+          }
+          return { ok: true, enabled: false, verifiedLive: true, definition: def }
+        }
+
+        if (def.managerKind === 'systemd-system' && !caps.isElevated) {
+          return {
+            ok: false,
+            code: 'PRIVILEGE_REQUIRED',
+            definition: def,
+            message: `System-wide systemd unit (${def.unitName}) requires root privilege (sudo). Use scope=login for systemd --user instead.`,
+          }
+        }
+        const systemdRunning = typeof overrides.systemdRunning === 'boolean' ? overrides.systemdRunning : detectSystemdRunning(platform)
         if (!systemdRunning) {
           return {
             ok: false,
@@ -750,27 +920,215 @@ export function createPlatformAdapter(overrides = {}) {
         if (enabled) {
           await mkdir(dirname(def.targetPath), { recursive: true })
           await writeFile(def.targetPath, def.content, 'utf8')
-          const reload = spawnSync('systemctl', [...scopeArgs, 'daemon-reload'], { encoding: 'utf8', timeout: 10_000 })
-          if (reload.status !== 0) {
-            return { ok: false, code: 'SYSTEMCTL_FAILED', message: reload.stderr?.trim() || 'systemctl daemon-reload failed' }
+          const reload = execCmd('systemctl', [...scopeArgs, 'daemon-reload'])
+          if (reload.error || reload.status !== 0) {
+            return { ok: false, code: 'SYSTEMCTL_FAILED', definition: def, message: reload.stderr?.trim() || reload.error?.message || 'systemctl daemon-reload failed' }
           }
-          const enable = spawnSync('systemctl', [...scopeArgs, 'enable', def.unitName], { encoding: 'utf8', timeout: 10_000 })
-          if (enable.status !== 0) {
-            return { ok: false, code: 'SYSTEMCTL_FAILED', message: enable.stderr?.trim() || 'systemctl enable failed' }
+          const enable = execCmd('systemctl', [...scopeArgs, 'enable', def.unitName])
+          if (enable.error || enable.status !== 0) {
+            return { ok: false, code: 'SYSTEMCTL_FAILED', definition: def, message: enable.stderr?.trim() || enable.error?.message || 'systemctl enable failed' }
           }
-          return { ok: true, enabled: true, definition: def }
+          const verify = execCmd('systemctl', [...scopeArgs, 'is-enabled', def.unitName])
+          if (verify.error || verify.status !== 0) {
+            return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `systemctl is-enabled verification failed for ${def.unitName}: ${verify.stderr?.trim() || verify.stdout?.trim() || 'not enabled'}` }
+          }
+          return { ok: true, enabled: true, verifiedLive: true, definition: def }
         }
-        spawnSync('systemctl', [...scopeArgs, 'disable', def.unitName], { encoding: 'utf8', timeout: 10_000 })
-        await rm(def.targetPath, { force: true }).catch(() => {})
-        spawnSync('systemctl', [...scopeArgs, 'daemon-reload'], { encoding: 'utf8', timeout: 10_000 })
-        return { ok: true, enabled: false, definition: def }
+        const preEnabled = execCmd('systemctl', [...scopeArgs, 'is-enabled', def.unitName])
+        if (!preEnabled.error && preEnabled.status === 0) {
+          const dis = execCmd('systemctl', [...scopeArgs, 'disable', def.unitName])
+          if (dis.error || dis.status !== 0) {
+            return { ok: false, code: 'SYSTEMCTL_FAILED', definition: def, message: dis.stderr?.trim() || dis.error?.message || `systemctl disable ${def.unitName} failed` }
+          }
+        }
+        try {
+          await rm(def.targetPath, { force: true })
+        } catch (rmErr) {
+          return { ok: false, code: 'AUTOSTART_REMOVE_FAILED', definition: def, message: `Failed to remove unit file ${def.targetPath}: ${rmErr.message}` }
+        }
+        const reload = execCmd('systemctl', [...scopeArgs, 'daemon-reload'])
+        if (reload.error || reload.status !== 0) {
+          return { ok: false, code: 'SYSTEMCTL_FAILED', definition: def, message: reload.stderr?.trim() || reload.error?.message || 'systemctl daemon-reload failed after disable' }
+        }
+        if (existsSync(def.targetPath)) {
+          return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `Unit file still exists after removal: ${def.targetPath}` }
+        }
+        const postEnabled = execCmd('systemctl', [...scopeArgs, 'is-enabled', def.unitName])
+        if (!postEnabled.error && postEnabled.status === 0) {
+          return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `Unit ${def.unitName} still reports enabled after disable.` }
+        }
+        return { ok: true, enabled: false, verifiedLive: true, definition: def }
+      }
+
+      if (platform === 'win32') {
+        if (def.managerKind === 'windows-task-scheduler') {
+          if (enabled) {
+            if (def.launcherPath && def.launcherScript) {
+              await mkdir(dirname(def.launcherPath), { recursive: true })
+              await writeFile(def.launcherPath, def.launcherScript, 'utf8')
+            }
+            const tr = def.launcherPath ? `"${def.launcherPath}"` : `"${installation?.executablePath || 'dsh'}"`
+            const create = execCmd('schtasks', ['/Create', '/TN', def.unitName, '/SC', 'ONLOGON', '/TR', tr, '/F'])
+            if (create.error || create.status !== 0) {
+              return {
+                ok: false,
+                code: 'SCHTASKS_FAILED',
+                definition: def,
+                message: create.stderr?.trim() || create.stdout?.trim() || create.error?.message || `schtasks /Create failed for ${def.unitName}`,
+              }
+            }
+            const verify = execCmd('schtasks', ['/Query', '/TN', def.unitName, '/FO', 'LIST'])
+            if (verify.error || verify.status !== 0) {
+              return {
+                ok: false,
+                code: 'AUTOSTART_VERIFY_FAILED',
+                definition: def,
+                message: `Task Scheduler read-back verification failed for ${def.unitName}.`,
+              }
+            }
+            return { ok: true, enabled: true, verifiedLive: true, definition: def }
+          }
+          const preQuery = execCmd('schtasks', ['/Query', '/TN', def.unitName, '/FO', 'LIST'])
+          if (!preQuery.error && preQuery.status === 0) {
+            const del = execCmd('schtasks', ['/Delete', '/TN', def.unitName, '/F'])
+            if (del.error || del.status !== 0) {
+              return {
+                ok: false,
+                code: 'SCHTASKS_FAILED',
+                definition: def,
+                message: del.stderr?.trim() || del.stdout?.trim() || del.error?.message || `schtasks /Delete failed for ${def.unitName}`,
+              }
+            }
+          }
+          if (def.launcherPath) {
+            await rm(def.launcherPath, { force: true }).catch(() => {})
+          }
+          const postQuery = execCmd('schtasks', ['/Query', '/TN', def.unitName, '/FO', 'LIST'])
+          if (!postQuery.error && postQuery.status === 0) {
+            return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `Task Scheduler entry ${def.unitName} still exists after deletion.` }
+          }
+          return { ok: true, enabled: false, verifiedLive: true, definition: def }
+        }
+
+        if (def.managerKind === 'windows-service') {
+          if (!caps.isElevated) {
+            return {
+              ok: false,
+              code: 'PRIVILEGE_REQUIRED',
+              definition: def,
+              message: `Windows Service management (${def.unitName}) requires an elevated Administrator shell.`,
+            }
+          }
+          const wrapper = caps.autostart?.web?.windowsServiceWrapper ?? def.serviceWrapperPath
+          if (enabled && !wrapper) {
+            return {
+              ok: false,
+              code: 'SERVICE_WRAPPER_REQUIRED',
+              definition: def,
+              message: 'Windows boot services require a Win32 SCM service wrapper (XIAOXING_WINDOWS_SERVICE_WRAPPER pointing to WinSW/NSSM); plain Node.js/dsh.cmd cannot answer SCM directly. Use login Task Scheduler instead.',
+            }
+          }
+          if (enabled) {
+            const pre = execCmd('sc.exe', ['query', def.unitName])
+            if (!pre.error && pre.status === 0) {
+              const cfg = execCmd('sc.exe', ['config', def.unitName, `binPath=`, def.content, 'start=', 'auto'])
+              if (cfg.error || cfg.status !== 0) {
+                return { ok: false, code: 'SC_FAILED', definition: def, message: cfg.stderr?.trim() || cfg.stdout?.trim() || 'sc.exe config failed' }
+              }
+            } else {
+              const crt = execCmd('sc.exe', ['create', def.unitName, 'binPath=', def.content, 'start=', 'auto'])
+              if (crt.error || crt.status !== 0) {
+                return { ok: false, code: 'SC_FAILED', definition: def, message: crt.stderr?.trim() || crt.stdout?.trim() || 'sc.exe create failed' }
+              }
+            }
+            if (instance.autostartPolicy?.crashRecovery === 'os-managed') {
+              const failCfg = execCmd('sc.exe', ['failure', def.unitName, 'reset=', '86400', 'actions=', 'restart/5000/restart/15000/restart/30000'])
+              if (failCfg.error || failCfg.status !== 0) {
+                return { ok: false, code: 'SC_FAILED', definition: def, message: failCfg.stderr?.trim() || failCfg.stdout?.trim() || 'sc.exe failure policy failed' }
+              }
+            }
+            const verify = execCmd('sc.exe', ['query', def.unitName])
+            if (verify.error || verify.status !== 0) {
+              return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `Windows Service read-back failed for ${def.unitName}.` }
+            }
+            return { ok: true, enabled: true, verifiedLive: true, definition: def }
+          }
+          const pre = execCmd('sc.exe', ['query', def.unitName])
+          if (!pre.error && pre.status === 0) {
+            execCmd('sc.exe', ['stop', def.unitName])
+            const del = execCmd('sc.exe', ['delete', def.unitName])
+            if (del.error || del.status !== 0) {
+              return { ok: false, code: 'SC_FAILED', definition: def, message: del.stderr?.trim() || del.stdout?.trim() || 'sc.exe delete failed' }
+            }
+          }
+          return { ok: true, enabled: false, verifiedLive: true, definition: def }
+        }
+      }
+
+      if (platform === 'darwin') {
+        const isDaemon = def.managerKind === 'launchd-daemon'
+        if (isDaemon && !caps.isElevated) {
+          return {
+            ok: false,
+            code: 'PRIVILEGE_REQUIRED',
+            definition: def,
+            message: `macOS system LaunchDaemon (${def.targetPath}) requires root privilege (sudo). Use scope=login for LaunchAgent instead.`,
+          }
+        }
+        const domain = isDaemon ? 'system' : `gui/${getUid()}`
+        if (enabled) {
+          await mkdir(dirname(def.targetPath), { recursive: true })
+          await writeFile(def.targetPath, def.content, 'utf8')
+          // Unload any stale registration cleanly before bootstrapping fresh plist.
+          execCmd('launchctl', ['bootout', `${domain}/${def.unitName}`])
+          const boot = execCmd('launchctl', ['bootstrap', domain, def.targetPath])
+          if (boot.error || boot.status !== 0) {
+            return {
+              ok: false,
+              code: 'LAUNCHCTL_FAILED',
+              definition: def,
+              message: boot.stderr?.trim() || boot.stdout?.trim() || boot.error?.message || `launchctl bootstrap ${domain} failed`,
+            }
+          }
+          const verify = execCmd('launchctl', ['print', `${domain}/${def.unitName}`])
+          if (verify.error || verify.status !== 0) {
+            return {
+              ok: false,
+              code: 'AUTOSTART_VERIFY_FAILED',
+              definition: def,
+              message: `launchctl print verification failed for ${domain}/${def.unitName}.`,
+            }
+          }
+          return { ok: true, enabled: true, verifiedLive: true, definition: def }
+        }
+        const preLoaded = execCmd('launchctl', ['print', `${domain}/${def.unitName}`])
+        if (!preLoaded.error && preLoaded.status === 0) {
+          const out = execCmd('launchctl', ['bootout', `${domain}/${def.unitName}`])
+          if (out.error || out.status !== 0) {
+            return {
+              ok: false,
+              code: 'LAUNCHCTL_FAILED',
+              definition: def,
+              message: out.stderr?.trim() || out.stdout?.trim() || out.error?.message || `launchctl bootout failed for ${domain}/${def.unitName}`,
+            }
+          }
+        }
+        try {
+          await rm(def.targetPath, { force: true })
+        } catch (rmErr) {
+          return { ok: false, code: 'AUTOSTART_REMOVE_FAILED', definition: def, message: `Failed to remove plist ${def.targetPath}: ${rmErr.message}` }
+        }
+        if (existsSync(def.targetPath)) {
+          return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `Plist still exists after removal: ${def.targetPath}` }
+        }
+        return { ok: true, enabled: false, verifiedLive: true, definition: def }
       }
 
       return {
         ok: false,
-        code: 'REQUIRES_LIVE_HOST_CONFIRMATION',
+        code: 'UNSUPPORTED_PLATFORM',
         definition: def,
-        message: `Live OS autostart mutation (${def.managerKind}) must be executed directly via standalone script on the target host with user authorization: ${def.commandPreview}`,
+        message: `OS autostart (${def.managerKind}) is not supported on platform "${platform}".`,
       }
     },
 
@@ -842,28 +1200,96 @@ export function createPlatformAdapter(overrides = {}) {
     },
 
     /**
-     * Query OS service status if instance is managed by a live native service manager.
+     * Query OS service status across Linux systemd, macOS launchd, and Windows SCM / Task Scheduler
+     * so lifecycle operations always know the ACTUAL supervising manager and live PID.
      */
     async queryServiceStatus(instance) {
-      if (platform === 'linux' && instance?.autostartPolicy?.enabled && detectSystemdRunning(platform)) {
-        const unitName = `${instance.autostartPolicy.unitName || `xiaoxing-dsh-${instance.id}`}.service`
-        const scopeArgs = instance.autostartPolicy.scope === 'boot' ? [] : ['--user']
+      const policy = instance?.autostartPolicy
+      const scope = policy?.scope ?? 'login'
+      const baseUnit = policy?.unitName || `xiaoxing-dsh-${String(instance?.id || '').replace(/[^a-zA-Z0-9_-]/gu, '-')}`
+
+      if (platform === 'linux' && instance?.mode === 'web') {
+        const systemdRunning = typeof overrides.systemdRunning === 'boolean' ? overrides.systemdRunning : detectSystemdRunning(platform)
+        if (systemdRunning && (policy?.enabled || existsSync(scope === 'boot' ? `/etc/systemd/system/${baseUnit}.service` : join(homedir(), '.config', 'systemd', 'user', `${baseUnit}.service`)))) {
+          const unitName = `${baseUnit}.service`
+          const scopeArgs = scope === 'boot' ? [] : ['--user']
+          try {
+            const res = execCmd('systemctl', [...scopeArgs, 'show', unitName, '-p', 'LoadState,ActiveState,SubState,MainPID'], { timeout: 3000 })
+            if (!res.error && res.status === 0) {
+              const props = Object.fromEntries(
+                String(res.stdout ?? '').split(/\r?\n/u).filter(Boolean).map(line => {
+                  const idx = line.indexOf('=')
+                  return [line.slice(0, idx), line.slice(idx + 1)]
+                }),
+              )
+              if (props.LoadState === 'loaded') {
+                const pid = Number(props.MainPID)
+                return {
+                  known: true,
+                  managerKind: scope === 'boot' ? 'systemd-system' : 'systemd-user',
+                  unitName,
+                  scope,
+                  active: props.ActiveState === 'active' || props.ActiveState === 'activating',
+                  failed: props.ActiveState === 'failed',
+                  pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+                  state: props.ActiveState,
+                }
+              }
+            }
+          } catch {}
+        }
+      }
+
+      if (platform === 'darwin') {
+        const label = `my.luoli.xiaoxing.dsh.${String(instance?.id || '').replace(/[^a-zA-Z0-9_-]/gu, '-')}`
+        const plistPath = scope === 'boot'
+          ? `/Library/LaunchDaemons/${label}.plist`
+          : join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`)
+        if (policy?.enabled || existsSync(plistPath)) {
+          const domain = scope === 'boot' ? 'system' : `gui/${getUid()}`
+          try {
+            const res = execCmd('launchctl', ['print', `${domain}/${label}`], { timeout: 3000 })
+            if (!res.error && res.status === 0) {
+              const out = String(res.stdout ?? '')
+              const stateMatch = /^\s*state\s*=\s*(\S+)/imu.exec(out)
+              const pidMatch = /^\s*pid\s*=\s*(\d+)/imu.exec(out)
+              const exitMatch = /^\s*last exit code\s*=\s*(-?\d+)/imu.exec(out)
+              const state = stateMatch?.[1]?.toLowerCase() ?? 'unknown'
+              const pid = pidMatch ? Number(pidMatch[1]) : null
+              const lastExit = exitMatch ? Number(exitMatch[1]) : 0
+              return {
+                known: true,
+                managerKind: scope === 'boot' ? 'launchd-daemon' : 'launchd-agent',
+                unitName: label,
+                domain,
+                plistPath,
+                active: state === 'running' || (Number.isInteger(pid) && pid > 0),
+                failed: state !== 'running' && lastExit !== 0,
+                pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+                state,
+              }
+            }
+          } catch {}
+        }
+      }
+
+      if (platform === 'win32' && policy?.enabled && scope === 'boot' && instance?.mode === 'web') {
         try {
-          const res = spawnSync('systemctl', [...scopeArgs, 'show', unitName, '-p', 'ActiveState,SubState,MainPID'], { encoding: 'utf8', timeout: 3000 })
-          if (res.status === 0) {
-            const props = Object.fromEntries(
-              res.stdout.split(/\r?\n/u).filter(Boolean).map(line => {
-                const idx = line.indexOf('=')
-                return [line.slice(0, idx), line.slice(idx + 1)]
-              }),
-            )
-            const pid = Number(props.MainPID)
+          const res = execCmd('sc.exe', ['queryex', baseUnit], { timeout: 4000 })
+          if (!res.error && res.status === 0) {
+            const out = String(res.stdout ?? '')
+            const stateMatch = /STATE\s*:\s*\d+\s+(\S+)/iu.exec(out)
+            const pidMatch = /PID\s*:\s*(\d+)/iu.exec(out)
+            const state = stateMatch?.[1]?.toUpperCase() ?? 'UNKNOWN'
+            const pid = pidMatch ? Number(pidMatch[1]) : null
             return {
               known: true,
-              active: props.ActiveState === 'active' || props.ActiveState === 'activating',
-              failed: props.ActiveState === 'failed',
+              managerKind: 'windows-service',
+              unitName: baseUnit,
+              active: state === 'RUNNING' || state === 'START_PENDING',
+              failed: false,
               pid: Number.isInteger(pid) && pid > 0 ? pid : null,
-              state: props.ActiveState,
+              state,
             }
           }
         } catch {}
@@ -872,16 +1298,72 @@ export function createPlatformAdapter(overrides = {}) {
     },
 
     /**
-     * Start an instance directly (detached with stdout/stderr log redirection on Linux/macOS/Windows).
+     * Start an instance via its ACTUAL OS supervisor when supervised (systemd, launchd, Windows Service),
+     * or as a detached verified direct process otherwise.
      */
-    async startInstance(instance, installation, profile, { dryRun = false, logDir = null, stateDir = null } = {}) {
+    async startInstance(instance, installation, profile, { dryRun = false, logDir = null, stateDir = null, serviceStatus = null } = {}) {
+      const svc = serviceStatus ?? await this.queryServiceStatus(instance)
+      if (svc?.known) {
+        if (svc.managerKind === 'systemd-user' || svc.managerKind === 'systemd-system') {
+          const scopeArgs = svc.managerKind === 'systemd-system' ? [] : ['--user']
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: svc.managerKind, command: ['systemctl', ...scopeArgs, 'start', svc.unitName], message: `[dry-run] Would start ${svc.unitName} via ${svc.managerKind}` }
+          }
+          const res = execCmd('systemctl', [...scopeArgs, 'start', svc.unitName], { timeout: 15_000 })
+          if (res.error || res.status !== 0) {
+            return { ok: false, code: 'SERVICE_START_FAILED', managedBy: svc.managerKind, message: res.stderr?.trim() || res.error?.message || `systemctl start ${svc.unitName} failed` }
+          }
+          const after = await this.queryServiceStatus(instance)
+          return { ok: true, managedBy: svc.managerKind, pid: after?.pid ?? null, command: ['systemctl', ...scopeArgs, 'start', svc.unitName], commandHint: `--profile ${profile.name}` }
+        }
+        if (svc.managerKind === 'launchd-agent' || svc.managerKind === 'launchd-daemon') {
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: svc.managerKind, command: ['launchctl', 'kickstart', '-k', `${svc.domain}/${svc.unitName}`], message: `[dry-run] Would start ${svc.unitName} via ${svc.managerKind}` }
+          }
+          const res = execCmd('launchctl', ['kickstart', '-k', `${svc.domain}/${svc.unitName}`], { timeout: 15_000 })
+          if (res.error || res.status !== 0) {
+            return { ok: false, code: 'SERVICE_START_FAILED', managedBy: svc.managerKind, message: res.stderr?.trim() || res.error?.message || `launchctl kickstart failed for ${svc.unitName}` }
+          }
+          const after = await this.queryServiceStatus(instance)
+          return { ok: true, managedBy: svc.managerKind, pid: after?.pid ?? null, command: ['launchctl', 'kickstart', '-k', `${svc.domain}/${svc.unitName}`], commandHint: `--profile ${profile.name}` }
+        }
+        if (svc.managerKind === 'windows-service') {
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: 'windows-service', command: ['sc.exe', 'start', svc.unitName], message: `[dry-run] Would start Windows Service ${svc.unitName}` }
+          }
+          const res = execCmd('sc.exe', ['start', svc.unitName], { timeout: 15_000 })
+          if (res.error || res.status !== 0) {
+            return { ok: false, code: 'SERVICE_START_FAILED', managedBy: 'windows-service', message: res.stderr?.trim() || res.stdout?.trim() || `sc.exe start ${svc.unitName} failed` }
+          }
+          const after = await this.queryServiceStatus(instance)
+          return { ok: true, managedBy: 'windows-service', pid: after?.pid ?? null, command: ['sc.exe', 'start', svc.unitName], commandHint: `--profile ${profile.name}` }
+        }
+      }
+
+      // macOS launchd plist exists on disk (e.g. after user stop booted it out) -> bootstrap back into launchd so it stays supervised!
+      if (platform === 'darwin' && instance?.autostartPolicy?.enabled) {
+        const def = renderAutostartDefinition({ instance, installation, profile, platform })
+        if (existsSync(def.targetPath)) {
+          const domain = def.managerKind === 'launchd-daemon' ? 'system' : `gui/${getUid()}`
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: def.managerKind, command: ['launchctl', 'bootstrap', domain, def.targetPath], message: `[dry-run] Would bootstrap ${def.unitName} into ${def.managerKind}` }
+          }
+          const boot = execCmd('launchctl', ['bootstrap', domain, def.targetPath], { timeout: 15_000 })
+          if (boot.error || boot.status !== 0) {
+            return { ok: false, code: 'SERVICE_START_FAILED', managedBy: def.managerKind, message: boot.stderr?.trim() || boot.error?.message || `launchctl bootstrap failed for ${def.unitName}` }
+          }
+          const after = await this.queryServiceStatus(instance)
+          return { ok: true, managedBy: def.managerKind, pid: after?.pid ?? null, command: ['launchctl', 'bootstrap', domain, def.targetPath], commandHint: `--profile ${profile.name}` }
+        }
+      }
+
       const args = buildInstanceLaunchArgs(instance, profile)
       const exe = installation?.executablePath || installation?.cliPath
       if (!exe) {
         return { ok: false, code: 'EXECUTABLE_MISSING', message: 'No executable or CLI path configured for this installation.' }
       }
       if (dryRun) {
-        return { ok: true, dryRun: true, command: [exe, ...args], message: `[dry-run] Would start ${instance.id}` }
+        return { ok: true, dryRun: true, managedBy: 'direct-process', command: [exe, ...args], message: `[dry-run] Would start ${instance.id}` }
       }
       if (!(await pathExists(exe))) {
         return { ok: false, code: 'EXECUTABLE_MISSING', message: `Executable not found: ${exe}` }
@@ -930,6 +1412,7 @@ export function createPlatformAdapter(overrides = {}) {
         }
         return {
           ok: true,
+          managedBy: 'direct-process',
           pid,
           logFile,
           command: [launchSpec.command, ...launchSpec.args],
@@ -943,11 +1426,53 @@ export function createPlatformAdapter(overrides = {}) {
     },
 
     /**
-     * Gracefully stop a verified owned process (`SIGTERM` -> wait up to 5s -> bounded `SIGKILL`).
-     * On Windows, uses `taskkill /PID <pid> /T` (then `/F`) to terminate the verified process tree cleanly
-     * so child `node.exe` workers never stay orphaned on the listener port.
+     * Stop an instance via its ACTUAL supervising OS manager when supervised (preventing crash-restart loops!),
+     * or gracefully stop a verified owned direct process (`SIGTERM` / `taskkill /T`).
      */
     async stopInstance(instance, probeResult, { dryRun = false } = {}) {
+      const svc = probeResult?.serviceStatus ?? await this.queryServiceStatus(instance)
+      if (svc?.known && svc.active) {
+        if (svc.managerKind === 'systemd-user' || svc.managerKind === 'systemd-system') {
+          const scopeArgs = svc.managerKind === 'systemd-system' ? [] : ['--user']
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: svc.managerKind, message: `[dry-run] Would stop ${svc.unitName} via ${svc.managerKind}` }
+          }
+          const res = execCmd('systemctl', [...scopeArgs, 'stop', svc.unitName], { timeout: 15_000 })
+          if (res.error || res.status !== 0) {
+            return { ok: false, code: 'SERVICE_STOP_FAILED', managedBy: svc.managerKind, message: res.stderr?.trim() || res.error?.message || `systemctl stop ${svc.unitName} failed` }
+          }
+          const after = await this.queryServiceStatus(instance)
+          return { ok: !after?.active, managedBy: svc.managerKind, stoppedPid: svc.pid ?? null, signal: 'SYSTEMCTL_STOP' }
+        }
+        if (svc.managerKind === 'launchd-agent' || svc.managerKind === 'launchd-daemon') {
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: svc.managerKind, message: `[dry-run] Would bootout ${svc.unitName} via ${svc.managerKind}` }
+          }
+          const res = execCmd('launchctl', ['bootout', `${svc.domain}/${svc.unitName}`], { timeout: 15_000 })
+          if (res.error || res.status !== 0) {
+            return { ok: false, code: 'SERVICE_STOP_FAILED', managedBy: svc.managerKind, message: res.stderr?.trim() || res.error?.message || `launchctl bootout failed for ${svc.unitName}` }
+          }
+          const after = await this.queryServiceStatus(instance)
+          return { ok: !after?.active, managedBy: svc.managerKind, stoppedPid: svc.pid ?? null, signal: 'LAUNCHCTL_BOOTOUT' }
+        }
+        if (svc.managerKind === 'windows-service') {
+          if (dryRun) {
+            return { ok: true, dryRun: true, managedBy: 'windows-service', message: `[dry-run] Would stop Windows Service ${svc.unitName}` }
+          }
+          const res = execCmd('sc.exe', ['stop', svc.unitName], { timeout: 15_000 })
+          if (res.error || res.status !== 0) {
+            return { ok: false, code: 'SERVICE_STOP_FAILED', managedBy: 'windows-service', message: res.stderr?.trim() || res.stdout?.trim() || `sc.exe stop ${svc.unitName} failed` }
+          }
+          const deadline = Date.now() + 8000
+          let after = await this.queryServiceStatus(instance)
+          while (after?.active && Date.now() < deadline) {
+            await delay(250)
+            after = await this.queryServiceStatus(instance)
+          }
+          return { ok: !after?.active, managedBy: 'windows-service', stoppedPid: svc.pid ?? null, signal: 'SC_STOP' }
+        }
+      }
+
       if (dryRun) {
         return { ok: true, dryRun: true, message: `[dry-run] Would stop ${instance.id}` }
       }
@@ -1004,7 +1529,41 @@ export function createPlatformAdapter(overrides = {}) {
         }
       }
       await delay(150)
-      return { ok: !isPidAlive(pid), stoppedPid: pid, signal: 'SIGKILL' }
+        return { ok: !isPidAlive(pid), stoppedPid: pid, signal: 'SIGKILL' }
+    },
+
+    /**
+     * Native single-step supervised restart when actually managed by systemd or launchd
+     * (keeps the restarted process inside OS supervision with zero duplicate processes).
+     * Returns `null` when direct stop+start should be used instead.
+     */
+    async restartSupervisedInstance(instance, profile, probeResult, { dryRun = false } = {}) {
+      const svc = probeResult?.serviceStatus ?? await this.queryServiceStatus(instance)
+      if (!svc?.known || !svc.active) return null
+      if (svc.managerKind === 'systemd-user' || svc.managerKind === 'systemd-system') {
+        const scopeArgs = svc.managerKind === 'systemd-system' ? [] : ['--user']
+        if (dryRun) {
+          return { ok: true, dryRun: true, managedBy: svc.managerKind, command: ['systemctl', ...scopeArgs, 'restart', svc.unitName] }
+        }
+        const res = execCmd('systemctl', [...scopeArgs, 'restart', svc.unitName], { timeout: 15_000 })
+        if (res.error || res.status !== 0) {
+          return { ok: false, code: 'SERVICE_RESTART_FAILED', managedBy: svc.managerKind, message: res.stderr?.trim() || res.error?.message || `systemctl restart ${svc.unitName} failed` }
+        }
+        const after = await this.queryServiceStatus(instance)
+        return { ok: true, managedBy: svc.managerKind, pid: after?.pid ?? null, command: ['systemctl', ...scopeArgs, 'restart', svc.unitName], commandHint: `--profile ${profile.name}` }
+      }
+      if (svc.managerKind === 'launchd-agent' || svc.managerKind === 'launchd-daemon') {
+        if (dryRun) {
+          return { ok: true, dryRun: true, managedBy: svc.managerKind, command: ['launchctl', 'kickstart', '-k', `${svc.domain}/${svc.unitName}`] }
+        }
+        const res = execCmd('launchctl', ['kickstart', '-k', `${svc.domain}/${svc.unitName}`], { timeout: 15_000 })
+        if (res.error || res.status !== 0) {
+          return { ok: false, code: 'SERVICE_RESTART_FAILED', managedBy: svc.managerKind, message: res.stderr?.trim() || res.error?.message || `launchctl kickstart -k failed for ${svc.unitName}` }
+        }
+        const after = await this.queryServiceStatus(instance)
+        return { ok: true, managedBy: svc.managerKind, pid: after?.pid ?? null, command: ['launchctl', 'kickstart', '-k', `${svc.domain}/${svc.unitName}`], commandHint: `--profile ${profile.name}` }
+      }
+      return null
     },
 
     /**

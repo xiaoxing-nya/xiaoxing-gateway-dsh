@@ -28,13 +28,37 @@ export const HEALTH_STATES = Object.freeze([
 
 /**
  * Probe a loopback Web instance's HTTP endpoint with a tight timeout.
- * Accepts any valid HTTP response (including 200, 302, 401, 403) as proof the
- * DSH Web server is accepting HTTP connections on that listener.
+ * Inspects HTTP status code, headers, and a bounded body snippet to distinguish
+ * reachability, readiness, 5xx failures, and DSH Web identity (so unrelated
+ * services sharing a port are never misclassified as healthy).
  *
  * @param {string} url
  * @param {number} [timeoutMs=2500]
- * @returns {Promise<{ reachable: boolean, statusCode: number | null, latencyMs: number, error?: string }>}
+ * @returns {Promise<{ reachable: boolean, statusCode: number | null, statusClass?: string, dshSignature?: boolean, expectedAuth?: boolean, contentType?: string | null, latencyMs: number, error?: string }>}
  */
+function detectDshHttpSignature(statusCode, headers, bodySnippet) {
+  const body = String(bodySnippet ?? '')
+  if (
+    body.includes('__DSH_BOOT__')
+    || body.includes('--dsw-')
+    || body.includes('Connect to this Host')
+    || body.includes('dsh-auth-')
+    || /deepseek[\s-]harness/iu.test(body)
+  ) {
+    return true
+  }
+  const csp = String(headers?.get?.('content-security-policy') ?? '')
+  const cacheControl = String(headers?.get?.('cache-control') ?? '')
+  const nosniff = String(headers?.get?.('x-content-type-options') ?? '')
+  if (statusCode === 401 && body.trim().toLowerCase() === 'unauthorized' && cacheControl.includes('no-store')) {
+    return true
+  }
+  if (statusCode === 401 && csp.includes("frame-ancestors 'none'") && nosniff.toLowerCase() === 'nosniff') {
+    return true
+  }
+  return false
+}
+
 export async function probeHttpEndpoint(url, timeoutMs = 2500) {
   const started = Date.now()
   const controller = new AbortController()
@@ -46,15 +70,31 @@ export async function probeHttpEndpoint(url, timeoutMs = 2500) {
       redirect: 'manual',
       signal: controller.signal,
     })
+    let snippet = ''
+    try {
+      snippet = (await res.text()).slice(0, 2048)
+    } catch {}
+    const statusCode = res.status
+    const statusClass = statusCode >= 500
+      ? '5xx'
+      : (statusCode >= 400 ? '4xx' : (statusCode >= 300 ? '3xx' : (statusCode >= 200 ? '2xx' : '1xx')))
+    const dshSignature = detectDshHttpSignature(statusCode, res.headers, snippet)
     return {
       reachable: true,
-      statusCode: res.status,
+      statusCode,
+      statusClass,
+      dshSignature,
+      expectedAuth: statusCode === 401 || statusCode === 403,
+      contentType: res.headers?.get?.('content-type') ?? null,
       latencyMs: Date.now() - started,
     }
   } catch (error) {
     return {
       reachable: false,
       statusCode: null,
+      statusClass: 'none',
+      dshSignature: false,
+      expectedAuth: false,
       latencyMs: Date.now() - started,
       error: error?.name === 'AbortError' ? 'timeout' : String(error?.message ?? error),
     }
@@ -165,52 +205,92 @@ export function evaluateInstanceStatus(evidence) {
   let reason = 'Unable to verify runtime health.'
   let reasonCode = 'unverified'
   let reasonParams = {}
+  let readiness = 'unverified'
 
-  if (inMaintenance) {
-    healthState = 'maintenance'
-    reason = 'An active gateway maintenance transaction or one-shot task is running for this instance.'
-    reasonCode = 'maintenance'
-  } else if (inCurrentHostProcess) {
+  // Compute underlying runtime health & readiness BEFORE applying the maintenance overlay
+  // so callers (such as a self-restart task) can still verify real readiness!
+  if (inCurrentHostProcess) {
     healthState = hasDegradedDiagnostics ? 'degraded' : 'healthy'
+    readiness = hasDegradedDiagnostics ? 'degraded' : 'ready'
     reasonCode = hasDegradedDiagnostics ? 'current_host_degraded' : 'current_host_healthy'
     reason = hasDegradedDiagnostics
       ? 'Current Host process is responding, but one or more components reported degraded diagnostics.'
       : 'Current Host process is running and responding.'
   } else if (processState === 'service_failed') {
     healthState = 'start_failed'
+    readiness = 'unavailable'
     reasonCode = 'service_failed'
     reason = 'OS service manager reports the managed service failed to start or crashed.'
   } else if (processState === 'running' || processState === 'service_active') {
     if (httpProbe?.attempted) {
       if (httpProbe.reachable) {
-        healthState = hasDegradedDiagnostics ? 'degraded' : 'healthy'
-        reasonCode = hasDegradedDiagnostics ? 'web_degraded' : 'web_healthy'
-        reasonParams = { statusCode: httpProbe.statusCode }
-        reason = hasDegradedDiagnostics
-          ? `Endpoint reachable (HTTP ${httpProbe.statusCode}), with degraded diagnostics.`
-          : `Process verified and Web endpoint responded (HTTP ${httpProbe.statusCode}).`
+        const code = typeof httpProbe.statusCode === 'number' ? httpProbe.statusCode : null
+        reasonParams = { statusCode: code }
+        if (code !== null && code >= 500) {
+          // 5xx responses are NEVER healthy: distinguish transient startup 503 vs server failure.
+          if (code === 503 && withinStartingWindow) {
+            healthState = 'starting'
+            readiness = 'starting'
+            reasonCode = 'web_starting_503'
+            reason = `Web endpoint returned HTTP 503 during startup grace window; still initializing.`
+          } else if (code === 502 || code === 503 || code === 504) {
+            healthState = 'unresponsive'
+            readiness = 'unavailable'
+            reasonCode = 'web_http_5xx'
+            reason = `Web endpoint returned HTTP ${code}; service is unavailable.`
+          } else {
+            healthState = 'degraded'
+            readiness = 'degraded'
+            reasonCode = 'web_http_5xx'
+            reason = `Web endpoint returned server error HTTP ${code}.`
+          }
+        } else if (code !== null && code >= 400 && code !== 401 && code !== 403) {
+          healthState = 'degraded'
+          readiness = 'degraded'
+          reasonCode = 'web_unexpected_status'
+          reason = `Web endpoint returned unexpected HTTP ${code}; readiness could not be confirmed.`
+        } else if (httpProbe.dshSignature === false) {
+          // An explicitly non-DSH service responded on this port -> refuse to declare healthy!
+          healthState = 'unknown'
+          readiness = 'unverified'
+          reasonCode = 'web_foreign_service'
+          reason = `Endpoint responded (HTTP ${code ?? 'unknown'}) without recognizable DeepSeek Harness identity; refusing to mark healthy.`
+        } else {
+          // Verified owned process/service + valid 2xx/3xx or expected DSH 401/403 auth response.
+          healthState = hasDegradedDiagnostics ? 'degraded' : 'healthy'
+          readiness = hasDegradedDiagnostics ? 'degraded' : 'ready'
+          reasonCode = hasDegradedDiagnostics ? 'web_degraded' : 'web_healthy'
+          reason = hasDegradedDiagnostics
+            ? `Endpoint reachable (HTTP ${code}), with degraded diagnostics.`
+            : `Process verified and DSH Web endpoint ready (HTTP ${code}).`
+        }
       } else if (withinStartingWindow) {
         healthState = 'starting'
+        readiness = 'starting'
         reasonCode = 'web_starting'
         reason = 'Process is running and within startup grace window; endpoint not yet ready.'
       } else {
         healthState = 'unresponsive'
+        readiness = 'unavailable'
         reasonCode = 'web_unresponsive'
         reasonParams = { error: httpProbe.error ?? 'unreachable' }
         reason = `Process is running but Web endpoint did not respond (${httpProbe.error ?? 'unreachable'}).`
       }
     } else if (instance?.mode === 'desktop') {
       healthState = hasDegradedDiagnostics ? 'degraded' : 'healthy'
+      readiness = hasDegradedDiagnostics ? 'degraded' : 'ready'
       reasonCode = 'desktop_healthy'
       reason = 'Desktop process ownership verified.'
     } else {
       healthState = withinStartingWindow ? 'starting' : 'unknown'
+      readiness = withinStartingWindow ? 'starting' : 'unverified'
       reasonCode = 'process_running_no_probe'
       reason = 'Process is running, but no HTTP health endpoint could be probed.'
     }
   } else if (processState === 'stopped') {
     if (desiredState === 'stopped') {
       healthState = 'stopped'
+      readiness = 'stopped'
       reasonCode = instance?.lastUserStopAt ? 'stopped_by_user' : 'stopped_desired'
       if (instance?.lastUserStopAt) reasonParams = { timestamp: instance.lastUserStopAt }
       reason = instance?.lastUserStopAt
@@ -219,19 +299,32 @@ export function evaluateInstanceStatus(evidence) {
     } else {
       // Desired running, yet process is stopped.
       healthState = 'start_failed'
+      readiness = 'unavailable'
       reasonCode = 'start_failed'
       reason = 'Desired state is running, but no verified process or active service is running.'
     }
   } else {
     healthState = 'unknown'
+    readiness = 'unverified'
     reasonCode = 'unverified'
     reason = processInfo?.reason ?? 'Process ownership or service state could not be verified.'
+  }
+
+  const underlyingHealthState = healthState
+  const underlyingReasonCode = reasonCode
+  if (inMaintenance) {
+    healthState = 'maintenance'
+    reason = 'An active gateway maintenance transaction or one-shot task is running for this instance.'
+    reasonCode = 'maintenance'
   }
 
   return {
     desiredState,
     processState,
     healthState,
+    underlyingHealthState,
+    underlyingReasonCode,
+    readiness,
     reason,
     reasonCode,
     reasonParams,

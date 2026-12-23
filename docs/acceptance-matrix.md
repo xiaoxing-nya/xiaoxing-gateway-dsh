@@ -48,3 +48,22 @@
 1. **真实浏览器页面验收**：在具备图形浏览器的隔离测试 Profile 中打开 `设置 → 小星网关`，检查中英文切换、明暗主题、390px 窄屏布局、5 个分页交互点击与重启后重连体验。
 2. **真实宿主原生服务验收**：在非容器的 Linux（PID 1 `systemd`）、独立 Windows 测试机（Task Scheduler / Windows Service）与 macOS（`launchd`）上分别实测 `autostart enable/disable/repair` 与崩溃自动恢复边界。
 3. **Windows / macOS 真机实装写入验收**：Linux Debian 13 空目录 `install.sh | sh -s -- setup --mode web --start` 及真实 `dsh upgrade 0.3.0-rc.5` / `dsh rollback 0.3.0-rc.4` 已全部实机通过；后续仍需在独立 Windows 测试机实测 Desktop `0.3.0-rc.5` 安装/回退与 Web CLI 实装，以及在 macOS 实机验证 `install.sh` + `launchd`。
+
+## 5. 运维可靠性专项审核（P0 #01–#05、P1 #06–#11、P2）整改与验收记录
+
+基线：`81d3f49`（审核文档：`小星Bot/docs/gateway-v1-audit-handoff.md`）。全部 11 项问题与 P2 均已在隔离自动化套件（[reliability-audit.test.mjs](../tests/reliability-audit.test.mjs)，共 6 套 35 项测试）中完成先复现、再修复、再回归验证；本轮未触碰宿主机现用 `~/.dsh`、Windows 服务或计划任务。
+
+| 编号 | 基线问题 | 修复落点 | 自动化回归验证 | 实机待验部分 |
+|---|---|---|---|---|
+| **P0 #01** | 网关回退链路丢失 `rollback` 动作且刷新失败可退回 `main` | `release.mjs` 禁止已钉住 SHA 退回可变分支；`plugin-suite.js` / `service.js` / `runner.mjs` / `manager.mjs` 完整保留 `action: 'rollback'` 与不可变目标 | `reliability-audit.test.mjs` `[#01]` 覆盖预览→移交→任务落盘→`runner`→`dsh plugin add` 断网全链路 | 真实 Web 浏览器点击回退后重连体验 |
+| **P0 #02** | 自更新后重启失败任务仍标 `succeeded`；不重启未标待生效 | `runner.mjs` 拆分 `stages.{install,restart,verify}` 与 `verificationState`，校验重启返回、健康状态及 `package.json`/版本生效；`restartAfter=false` 显式标 `installed_pending_restart` | `reliability-audit.test.mjs` `[#02]` 覆盖重启返回 `{ok:false}` 与 `restartAfter=false` | 真实 DSH 自更新后浏览器自动/手动重连 |
+| **P0 #03** | 默认升级路径无健康验证、`healthyVersions` 提前写入、回退吞错 | `manager.mjs` 生产默认路径内建二进制/版本/运行健康校验（停止实例保持停止且延后晋升 `healthyVersions`）；`onRollback` 强制检查重装与重启动健康，失败返回 `RECOVERY_FAILED`；修复 `transactions.mjs` 误把本进程事务判中断的缺陷 | `reliability-audit.test.mjs` `[#03]` 覆盖无 `verifyHook` 的 A→坏 B 自动回退、不污染 `healthyVersions` 及恢复 A 失败报 `RECOVERY_FAILED` | 真机断电恢复与实网版本升级回退 |
+| **P0 #04** | Windows/macOS 自启动仅预览；Linux 禁用吞错 | `platform.mjs` 补齐 Windows Task Scheduler（含环境变量封装 `.cmd`）创建/查询/删除回读、Windows Service 诚实门禁（缺 SCM 包装器或管理员权限时禁用并报错）、macOS LaunchAgent/Daemon `launchctl` 闭环、Linux `systemd` 禁用错误检查与 XDG 分支 | `reliability-audit.test.mjs` `[#04]` 注入命令执行器完整验证三平台注册/回读/权限/失败处理 | 独立 Windows/macOS/在线 PID 1 `systemd` Linux 真机服务注册 |
+| **P0 #05** | 系统托管实例仍用 `spawn` / `kill` 绕开服务管理器 | `platform.mjs` 与 `manager.mjs` 统一先核实实际托管者（`systemd` / `launchd` / Windows Service / 直接进程），启停重启全部经对应原生管理器路由；重复启动幂等、未知归属拒杀 | `reliability-audit.test.mjs` `[#05 & #10]` 验证 `systemctl` 启动/幂等/单步重启/停止全路由 | 在线 `systemd` Linux / macOS `launchd` / Windows SCM 真机启停 |
+| **P1 #06** | HTTP `503`/`500` 与端口不明服务被判 `healthy` | `process-probe.mjs` 检查状态码与 DSH 响应指纹（实测本机 DSH `401` 响应头与页面标记），拒绝 `5xx`、异常 `4xx` 与 `dshSignature: false` 外来服务，输出 `readiness` | `reliability-audit.test.mjs` `[#06 & #07]` + 本机 `http://127.0.0.1:59544/` 实测响应指纹 | — |
+| **P1 #07** | 启动超时仍返回 `ok:true`；`maintenance` 遮蔽自重启健康校验 | `manager.mjs` 等待就绪同时覆盖 `running` 与 `service_active`，超时返回 `START_TIMEOUT`、晚退返回 `START_FAILED`；`evaluateInstanceStatus` 保留 `underlyingHealthState`，`getStatus` 支持 `ignoreTaskId` | `reliability-audit.test.mjs` `[#06 & #07]` | — |
+| **P1 #08** | `dsh uninstall` 仅删登记且未区分取消接管与卸载受管程序 | `manager.mjs` / `cli.mjs` 拆分为 `instance detach`（安全解绑不删文件）与 `dsh uninstall`（仅限受管 Web 前缀，拒绝接管外部安装，停机+清自启+删目录核验+保留用户数据+保护共享引用） | `reliability-audit.test.mjs` `[#08]` | 独立测试机实装目录删除验证 |
+| **P1 #09** | 插件覆盖记录无历史，无参数回退退化为裸包名 | `manager.mjs` 在 `profile.managedPlugins[pkg].history` 按 Profile 持久保存已验证的 `spec/version/sha/artifactKey`；无参回退自动定位最近不同健康制品，无历史报 `NO_ROLLBACK_ARTIFACT` | `reliability-audit.test.mjs` `[#09]` 覆盖同版本不同 SHA 提交回退与无历史失败 | — |
+| **P1 #10** | 多实例互斥与升级检查仅盯旧 `lastPid` | `manager.mjs` 统一 `_inspectInstanceLive`（实时服务查询 + PID 归属核验）并加跨进程 `profile-*.startlock` 锁 | `reliability-audit.test.mjs` `[#05 & #10]` 验证 PID 轮换后仍拦升级与同 Profile 并发启动 | — |
+| **P1 #11** | 独立 CLI 缺少离线命令编辑与插件启禁反馈 | 核实官方 `dsh plugin` CLI 无离线启禁命令：`cli.mjs` 显式提供 `plugin enable/disable` 返回 `OFFLINE_PLUGIN_TOGGLE_UNSUPPORTED` 与恢复路径（不篡改 DSH 内部文件）；补齐 `commands enable/disable/rename/aliases/reset/prune` 离线写入并验证重启生效 | `reliability-audit.test.mjs` `[#11]` 实测离线修改被 `XiaoxingCommandsService` 启动加载生效 | — |
+| **P2** | 重启缺少运行中任务保护；诊断与前端状态分离不足 | 实测确认 DSH Host `ctx.agents.list()` + `agent/status` 可靠暴露运行态：`service.js` / `index.js` / `client.js` 实现“等待空闲后重启 / 立即重启 / 取消”（无 `agents` 时诚实告警不虚报空闲，零常驻）；`diagnostics.mjs` 为全部异常附带绑定 `--instance` 的 `nextCommand`；前端分离展示已安装/已启用/运行/健康/待生效/阶段结果 | `reliability-audit.test.mjs` `[P2]` + `client-contract.test.mjs` EN/ZH 全量键对齐 | 真实浏览器 UI 交互渲染与断线重连体验 |

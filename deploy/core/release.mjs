@@ -372,6 +372,7 @@ export async function fetchGitHubRefSha(owner, repo, { ref = 'main', fetchImpl =
 export async function resolveGitHubTarballSpec(rawSpec, {
   resolveLatestSha = true,
   refreshPinned = false,
+  strictRefresh = false,
   fetchImpl = globalThis.fetch,
   timeoutMs = 4000,
 } = {}) {
@@ -397,6 +398,21 @@ export async function resolveGitHubTarballSpec(rawSpec, {
         immutable: true,
         sha,
       }
+    }
+  }
+  // Never silently downgrade an explicitly pinned immutable SHA back to a mutable branch URL!
+  if (pinnedSha) {
+    if (strictRefresh) {
+      const err = new Error(`Failed to resolve latest commit SHA for ${owner}/${repo} (${ref}); refusing to downgrade pinned artifact ${pinnedSha.slice(0, 8)} to mutable branch URL.`)
+      err.code = 'ARTIFACT_RESOLUTION_FAILED'
+      throw err
+    }
+    return {
+      spec: `https://github.com/${owner}/${repo}/archive/${pinnedSha}.tar.gz`,
+      isGitHub: true,
+      immutable: true,
+      sha: pinnedSha,
+      refreshFailed: true,
     }
   }
   const fallbackUrl = isTag

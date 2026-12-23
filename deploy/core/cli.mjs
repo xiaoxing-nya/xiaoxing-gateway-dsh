@@ -54,6 +54,8 @@ Commands:
   discover                                  Discover existing DSH Desktop/Web installations (read-only)
   instance list                             List registered instances
   instance add --mode <web|desktop> ...     Register or adopt an instance
+  instance detach [--instance <id>] [--dry-run | --yes]
+                                            Stop managing an instance (keeps DSH files & user data)
   instance select <id>                      Set default instance for read-only commands
   status                                    Show desired, process/service, and health status
   start | stop | restart                    Manage instance lifecycle
@@ -62,12 +64,19 @@ Commands:
   autostart disable                         Disable managed OS autostart
   autostart repair                          Re-register managed OS autostart entry
   dsh impact                                Preview affected instances for the shared Installation
-  dsh install|upgrade|set-version|rollback|uninstall [--channel stable|dev] [--version <ver>]
+  dsh install|upgrade|set-version|rollback [--channel stable|dev] [--version <ver>]
                                             Manage DSH host installation (CLI-only, never exposed in UI)
+  dsh uninstall [--instance <id>] [--dry-run | --yes]
+                                            Uninstall managed DSH Web prefix (preserves user data; refuses adopted)
   plugin install|update|rollback|uninstall <@xiaoxing/pkg> [--spec <spec>]
+  plugin enable|disable <@xiaoxing/pkg>     Inspect official offline toggle support & recovery paths
   plugin update-all [--if-enabled]
                                             Manage Xiaoxing suite plugins via official DSH CLI
   commands list|conflicts                   Inspect profile command config offline (marks live status unknown)
+  commands enable|disable|reset|prune <pluginId:commandId>
+  commands rename <pluginId:commandId> <newName>
+  commands aliases <pluginId:commandId> <a,b|clear>
+                                            Edit persisted profile command overrides offline (applies on next start)
   doctor check [--full]                     Run on-demand diagnostics
   doctor repair <repairActionId>            Preview (--dry-run) or execute matched safe repair
   doctor report                             Print redacted diagnostic report
@@ -206,7 +215,7 @@ export async function runCliCommand(argv, options = {}) {
   }
 
   const manager = options.manager ?? new GatewayManager({ stateDir: flags.stateDir })
-  const [cmd, sub, arg3] = positionals
+  const [cmd, sub, arg3, arg4] = positionals
 
   if (!cmd) {
     return {
@@ -281,6 +290,11 @@ export async function runCliCommand(argv, options = {}) {
         } else if (sub === 'select') {
           if (!arg3) throw new Error('Usage: instance select <instanceId>')
           data = await manager.selectDefaultInstance(arg3)
+        } else if (sub === 'detach') {
+          data = await manager.detachInstance(arg3 || flags.instance, {
+            dryRun: flags.dryRun,
+            confirmed: flags.yes,
+          })
         } else if (sub === 'add' || sub === 'adopt') {
           data = await manager.registerInstance({
             id: flags.id,
@@ -333,6 +347,11 @@ export async function runCliCommand(argv, options = {}) {
         if (sub === 'impact') {
           const target = await manager.resolveTargetInstance(flags.instance, { requireExplicitWhenMultiple: false })
           data = await manager.previewInstallationImpact(target.installation.id)
+        } else if (sub === 'detach') {
+          data = await manager.detachInstance(flags.instance, {
+            dryRun: flags.dryRun,
+            confirmed: flags.yes,
+          })
         } else if (['install', 'upgrade', 'set-version', 'rollback', 'uninstall'].includes(sub)) {
           data = await manager.applyDshVersionOperation({
             operation: sub,
@@ -343,6 +362,7 @@ export async function runCliCommand(argv, options = {}) {
             offlineDir: flags.offlineDir,
             registry: flags.registry,
             dryRun: flags.dryRun,
+            confirmed: flags.yes,
           })
         } else {
           throw new Error(`Unknown dsh subcommand: ${sub ?? '(missing)'}`)
@@ -359,8 +379,29 @@ export async function runCliCommand(argv, options = {}) {
           })
           break
         }
+        if ((sub === 'enable' || sub === 'disable') && arg3) {
+          if (!arg3.startsWith('@xiaoxing/')) {
+            throw Object.assign(
+              new Error(`Gateway only manages Xiaoxing suite plugins (@xiaoxing/*); refusing to manage "${arg3}".`),
+              { code: 'NON_XIAOXING_PLUGIN_FORBIDDEN' },
+            )
+          }
+          const instHint = flags.instance ? ` --instance ${flags.instance}` : ''
+          data = {
+            ok: false,
+            code: 'OFFLINE_PLUGIN_TOGGLE_UNSUPPORTED',
+            packageName: arg3,
+            action: sub,
+            message: `DSH 0.3.x official CLI ("dsh plugin") does not provide an offline bundle ${sub} command; Gateway refuses to tamper with DSH internal profile files directly.`,
+            recoveryPaths: [
+              'When DSH is running: toggle this plugin in Web UI (Settings -> Xiaoxing Gateway -> Plugins) or DSH native Plugins.',
+              `When a faulty plugin prevents DSH from starting: uninstall it cleanly via "xiaoxing plugin uninstall ${arg3}${instHint}" (uses official dsh plugin remove + snapshot), or restore a prior config snapshot via "xiaoxing backup restore <snapshotId>".`,
+            ],
+          }
+          break
+        }
         if (!['install', 'update', 'rollback', 'uninstall'].includes(sub) || !arg3) {
-          throw new Error('Usage: plugin <install|update|rollback|uninstall> <@xiaoxing/pkg> [--spec <spec>] | plugin update-all [--if-enabled]')
+          throw new Error('Usage: plugin <install|update|rollback|uninstall|enable|disable> <@xiaoxing/pkg> [--spec <spec>] | plugin update-all [--if-enabled]')
         }
         data = await manager.manageXiaoxingPlugin({
           action: sub,
@@ -376,6 +417,29 @@ export async function runCliCommand(argv, options = {}) {
       case 'commands': {
         if (!sub || sub === 'list' || sub === 'conflicts') {
           data = await manager.inspectOfflineCommands(flags.instance)
+        } else if (['enable', 'disable', 'reset', 'prune'].includes(sub)) {
+          if (!arg3) throw new Error(`Usage: commands ${sub} <pluginId:commandId>`)
+          data = await manager.editOfflineCommand(flags.instance, {
+            action: sub,
+            commandKey: arg3,
+            dryRun: flags.dryRun,
+          })
+        } else if (sub === 'rename') {
+          if (!arg3 || !arg4) throw new Error('Usage: commands rename <pluginId:commandId> <newPrimaryName>')
+          data = await manager.editOfflineCommand(flags.instance, {
+            action: 'rename',
+            commandKey: arg3,
+            name: arg4,
+            dryRun: flags.dryRun,
+          })
+        } else if (sub === 'aliases') {
+          if (!arg3 || arg4 === undefined) throw new Error('Usage: commands aliases <pluginId:commandId> <a,b|clear>')
+          data = await manager.editOfflineCommand(flags.instance, {
+            action: 'aliases',
+            commandKey: arg3,
+            aliases: arg4,
+            dryRun: flags.dryRun,
+          })
         } else {
           throw new Error(`Unknown commands subcommand: ${sub}`)
         }

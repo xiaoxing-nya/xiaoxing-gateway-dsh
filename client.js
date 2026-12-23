@@ -123,6 +123,18 @@ window.__ModuleLoader__.load({
       'overview.restart': 'Restart instance',
       'overview.stop': 'Stop instance',
       'overview.confirmAction': 'Confirm disruption and dispatch task',
+      'overview.waitForIdleRestart': 'Wait until idle & restart',
+      'overview.restartNow': 'Restart now (interrupt active turns)',
+      'overview.busyAgentsNotice': '{count} active session(s) are currently running.',
+      'overview.cannotDetectBusy': 'Active-turn detection is unavailable; restarting may interrupt running tasks.',
+      'overview.waitingForIdleDispatched': 'Queued restart {taskId}: waiting for {count} active session(s) to become idle.',
+      'task.verify.verified_running': 'Verified running',
+      'task.verify.installed_pending_restart': 'Installed (pending restart)',
+      'task.verify.rolled_back': 'Rolled back',
+      'task.verify.failed_recovery': 'Recovery failed',
+      'task.verify.failed': 'Failed',
+      'task.verify.preview': 'Preview',
+      'task.verify.stopped': 'Stopped',
       'overview.managerAbsent': 'Standalone manager not configured for this instance',
       'overview.unavailable.manager_not_initialized': 'Standalone manager is not initialized for this host. Run xiaoxing init and instance adopt via the standalone CLI to enable OS-managed restart, stop, autostart, and external self-update.',
       'overview.unavailable.registry_unreadable': 'Standalone manager registry is unreadable. Run xiaoxing doctor check via the standalone CLI.',
@@ -153,6 +165,10 @@ window.__ModuleLoader__.load({
       'plugins.state.failed': 'Failed',
       'plugins.state.not-installed': 'Not installed',
       'plugins.state.restart-required': 'Restart required',
+      'plugins.badge.installed': 'Installed',
+      'plugins.badge.notInstalled': 'Not installed',
+      'plugins.badge.enabled': 'Enabled',
+      'plugins.badge.disabled': 'Disabled',
       'plugins.installed': 'Installed {spec}.',
       'plugins.updated': '{name} updated.',
       'plugins.rolledBack': '{name} rolled back.',
@@ -242,6 +258,10 @@ window.__ModuleLoader__.load({
       'diag.severity.warning': 'Warning',
       'diag.severity.info': 'Info',
       'diag.cliOnly': 'CLI-only (use deploy script)',
+      'diag.requiresPrivilege': 'Requires privilege',
+      'diag.requiresRestart': 'Requires restart',
+      'diag.evidenceLabel': 'Evidence',
+      'diag.nextCommandLabel': 'Next command',
       'diag.previewRepair': 'Preview repair',
       'diag.applyRepair': 'Confirm & repair',
       'diag.repairPreview': 'Repair preview: {actionId}',
@@ -362,6 +382,18 @@ window.__ModuleLoader__.load({
       'overview.restart': '重启当前实例',
       'overview.stop': '停止当前实例',
       'overview.confirmAction': '确认中断影响并交由外部任务执行',
+      'overview.waitForIdleRestart': '等待空闲后重启',
+      'overview.restartNow': '立即重启（可能中断当前任务）',
+      'overview.busyAgentsNotice': '当前有 {count} 个会话正在运行任务。',
+      'overview.cannotDetectBusy': '当前无法可靠探测运行中任务，重启可能会中断正在进行的会话。',
+      'overview.waitingForIdleDispatched': '已排队重启任务 {taskId}：正等待 {count} 个运行中会话变为空闲。',
+      'task.verify.verified_running': '已验证生效',
+      'task.verify.installed_pending_restart': '已安装（待重启生效）',
+      'task.verify.rolled_back': '已回退',
+      'task.verify.failed_recovery': '恢复失败（已保留现场）',
+      'task.verify.failed': '失败',
+      'task.verify.preview': '仅预览',
+      'task.verify.stopped': '已停止',
       'overview.managerAbsent': '当前实例尚未接入独立管理器（保留命令与只读诊断）',
       'overview.unavailable.manager_not_initialized': '本机尚未初始化独立管理器。请通过独立 CLI 运行 xiaoxing init 与 instance adopt，以启用系统级重启、停止、自启动与外部自更新。',
       'overview.unavailable.registry_unreadable': '独立管理器注册表无法读取，请通过独立 CLI 运行 xiaoxing doctor check 检查。',
@@ -392,6 +424,10 @@ window.__ModuleLoader__.load({
       'plugins.state.failed': '加载失败',
       'plugins.state.not-installed': '未安装',
       'plugins.state.restart-required': '需重启生效',
+      'plugins.badge.installed': '已安装',
+      'plugins.badge.notInstalled': '未安装',
+      'plugins.badge.enabled': '已启用',
+      'plugins.badge.disabled': '已禁用',
       'plugins.installed': '已安装 {spec}。',
       'plugins.updated': '已更新 {name}。',
       'plugins.rolledBack': '已回退 {name}。',
@@ -481,6 +517,10 @@ window.__ModuleLoader__.load({
       'diag.severity.warning': '警告',
       'diag.severity.info': '信息',
       'diag.cliOnly': '仅限独立脚本',
+      'diag.requiresPrivilege': '需要提权',
+      'diag.requiresRestart': '需要重启',
+      'diag.evidenceLabel': '诊断证据',
+      'diag.nextCommandLabel': '建议下一步命令',
       'diag.previewRepair': '预览修复',
       'diag.applyRepair': '确认并修复',
       'diag.repairPreview': '修复预览：{actionId}',
@@ -939,14 +979,43 @@ window.__ModuleLoader__.load({
               pendingAction
                 ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
                   h('div', null, pendingAction.disruptionPreview?.reconnectNote ?? ''),
+                  pendingAction.disruptionPreview?.activity?.canDetect && pendingAction.disruptionPreview.activity.busyCount > 0
+                    ? h('div', { className: 'xxg-hint', style: { marginTop: '4px' } }, tf('overview.busyAgentsNotice', { count: pendingAction.disruptionPreview.activity.busyCount }))
+                    : (pendingAction.disruptionPreview?.activity?.canDetect === false
+                      ? h('div', { className: 'xxg-hint', style: { marginTop: '4px' } }, t('overview.cannotDetectBusy'))
+                      : null),
                   h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
+                    pendingAction.action === 'restart' && pendingAction.disruptionPreview?.activity?.waitForIdleSupported && pendingAction.disruptionPreview.activity.busyCount > 0
+                      ? h('button', {
+                        type: 'button',
+                        className: 'xxg-btn xxg-btnPrimary',
+                        disabled: busy,
+                        onClick: async () => {
+                          setBusy(true)
+                          const execRes = await rpc('executeInstanceAction', { action: 'restart', confirmed: true, waitForIdle: true })
+                          setBusy(false)
+                          setPendingAction(null)
+                          if (!execRes.ok) setNotice({ tone: 'err', text: execRes.message })
+                          else {
+                            setNotice({
+                              tone: 'ok',
+                              text: execRes.waitingForIdle
+                                ? tf('overview.waitingForIdleDispatched', { taskId: execRes.taskId, count: execRes.busyCount })
+                                : tf('overview.taskDispatched', { taskId: execRes.taskId, action: execRes.action }),
+                            })
+                            const tRes = await rpc('getTaskStatus')
+                            if (tRes.ok && Array.isArray(tRes.tasks)) setTasks(tRes.tasks)
+                          }
+                        },
+                      }, t('overview.waitForIdleRestart'))
+                      : null,
                     h('button', {
                       type: 'button',
-                      className: 'xxg-btn xxg-btnPrimary',
+                      className: pendingAction.action === 'restart' && pendingAction.disruptionPreview?.activity?.busyCount > 0 ? 'xxg-btn xxg-btnDanger' : 'xxg-btn xxg-btnPrimary',
                       disabled: busy,
                       onClick: async () => {
                         setBusy(true)
-                        const execRes = await rpc('executeInstanceAction', { action: pendingAction.action, confirmed: true })
+                        const execRes = await rpc('executeInstanceAction', { action: pendingAction.action, confirmed: true, waitForIdle: false })
                         setBusy(false)
                         setPendingAction(null)
                         if (!execRes.ok) setNotice({ tone: 'err', text: execRes.message })
@@ -956,7 +1025,7 @@ window.__ModuleLoader__.load({
                           if (tRes.ok && Array.isArray(tRes.tasks)) setTasks(tRes.tasks)
                         }
                       },
-                    }, t('overview.confirmAction')),
+                    }, pendingAction.action === 'restart' && pendingAction.disruptionPreview?.activity?.busyCount > 0 ? t('overview.restartNow') : t('overview.confirmAction')),
                     h('button', { type: 'button', className: 'xxg-btn', onClick: () => setPendingAction(null) }, t('cancel')),
                   ),
                 )
@@ -980,8 +1049,14 @@ window.__ModuleLoader__.load({
                 ? h('p', { className: 'xxg-hint' }, t('none'))
                 : h('div', { className: 'xxg-list' }, tasks.map(tk =>
                   h('div', { key: tk.taskId, className: 'xxg-row' },
-                    h('span', { className: 'xxg-mono' }, `${tk.taskId} · ${tk.kind}`),
-                    h('span', { className: pillClass(tk.status === 'succeeded' ? 'ok' : (tk.status === 'failed' ? 'err' : 'warn')) }, labelEnum('task.status', tk.status)),
+                    h('div', null,
+                      h('div', { className: 'xxg-mono' }, `${tk.taskId} · ${tk.kind}`),
+                      tk.error ? h('div', { className: 'xxg-hint' }, tk.error) : null,
+                    ),
+                    h('div', { className: 'xxg-actions' },
+                      tk.verificationState ? h('span', { className: 'xxg-pill' }, labelEnum('task.verify', tk.verificationState)) : null,
+                      h('span', { className: pillClass(tk.status === 'succeeded' ? 'ok' : (tk.status === 'failed' ? 'err' : 'warn')) }, labelEnum('task.status', tk.status)),
+                    ),
                   ),
                 )),
             ),
@@ -1075,6 +1150,8 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'xxg-mono xxg-hint' }, `${p.name}@${p.version}`),
                     ),
                     h('div', { className: 'xxg-actions' },
+                      h('span', { className: pillClass(p.installed ? 'neutral' : 'warn') }, p.installed ? t('plugins.badge.installed') : t('plugins.badge.notInstalled')),
+                      h('span', { className: pillClass(p.enabled ? 'brand' : 'neutral') }, p.enabled ? t('plugins.badge.enabled') : t('plugins.badge.disabled')),
                       h('span', { className: pillClass(p.effectiveState === 'running' ? 'ok' : (p.effectiveState === 'failed' ? 'err' : 'neutral')) }, labelEnum('plugins.state', p.effectiveState)),
                       h('span', { className: pillClass(p.compatibility?.compatible ? 'ok' : 'err') }, p.compatibility?.compatible ? t('plugins.compatible') : t('plugins.incompatible')),
                       (p.enginesDsh ?? p.compatibility?.enginesDsh)
@@ -1441,10 +1518,18 @@ window.__ModuleLoader__.load({
                     h('span', { className: pillClass(f.severity === 'error' ? 'err' : (f.severity === 'warning' ? 'warn' : 'neutral')) }, labelEnum('diag.severity', f.severity)),
                     h('span', { className: 'xxg-pill xxg-mono' }, f.id),
                     f.cliOnly ? h('span', { className: pillClass('brand') }, t('diag.cliOnly')) : null,
+                    f.requiresPrivilege ? h('span', { className: pillClass('warn') }, t('diag.requiresPrivilege')) : null,
+                    f.requiresRestart ? h('span', { className: pillClass('warn') }, t('diag.requiresRestart')) : null,
                   ),
                 ),
                 h('p', { className: 'xxg-hint' }, f.impact),
                 h('p', { className: 'xxg-hint' }, f.recommendation),
+                f.evidence && Object.keys(f.evidence).length > 0
+                  ? h('p', { className: 'xxg-hint xxg-mono' }, `${t('diag.evidenceLabel')}: ${JSON.stringify(f.evidence)}`)
+                  : null,
+                f.nextCommand
+                  ? h('p', { className: 'xxg-hint xxg-mono' }, `${t('diag.nextCommandLabel')}: ${f.nextCommand}`)
+                  : null,
                 f.autoFixable && f.allowedForCaller && f.repairActionId
                   ? h('div', { className: 'xxg-actions' },
                     h('button', {
