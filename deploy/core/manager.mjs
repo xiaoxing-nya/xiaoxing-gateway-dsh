@@ -24,7 +24,14 @@ import { pathExists, readJsonSafe, writeJsonAtomic } from './fs-atomic.mjs'
 import { createPlatformAdapter, renderAutostartDefinition } from './platform.mjs'
 import { checkPidAlive, evaluateInstanceStatus, probeHttpEndpoint, verifyProcessOwnership } from './process-probe.mjs'
 import { safeErrorMessage } from './redact.mjs'
-import { checkDshCompatibility, loadReleaseManifest, resolveOfflineArtifact } from './release.mjs'
+import {
+  checkDshCompatibility,
+  findXiaoxingCatalogEntry,
+  loadReleaseManifest,
+  resolveDshChannelTarget,
+  resolveOfflineArtifact,
+  resolvePluginSelection,
+} from './release.mjs'
 import { StateStore } from './state-store.mjs'
 import { createScopedSnapshot, detectInterruptedTransactions, recoverInterruptedTransaction, restoreScopedSnapshot, runTransaction } from './transactions.mjs'
 
@@ -126,6 +133,7 @@ export class GatewayManager {
         id: installationId,
         kind: mode === 'desktop' ? 'desktop' : 'web-cli',
         source: spec.source === 'managed' ? 'managed' : 'adopted',
+        channel: spec.channel === 'dev' ? 'dev' : (existingInstl?.channel || 'stable'),
         version: String(spec.version || existingInstl?.version || 'unknown'),
         installDir,
         executablePath: spec.executablePath ? resolve(spec.executablePath) : (existingInstl?.executablePath ?? null),
@@ -165,6 +173,9 @@ export class GatewayManager {
         profileDir,
         writable,
         isDesktopProfile: profileName.toLowerCase() === 'desktop',
+        managedPlugins: existingProf?.managedPlugins && typeof existingProf.managedPlugins === 'object'
+          ? existingProf.managedPlugins
+          : {},
         createdAt: existingProf?.createdAt ?? now,
         updatedAt: now,
       }
@@ -369,7 +380,7 @@ export class GatewayManager {
   /**
    * Start an instance, setting `desiredState: 'running'` and checking concurrent writable profile safety.
    */
-  async startInstance(instanceId, { dryRun = false, waitForHealthy = true, healthTimeoutMs = 8000 } = {}) {
+  async startInstance(instanceId, { dryRun = false, waitForHealthy = true, healthTimeoutMs = 8000, skipPluginAutoUpdate = false } = {}) {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: true })
     const { instance, installation, profile, allInstances } = target
 
@@ -382,6 +393,39 @@ export class GatewayManager {
             'PROFILE_IN_USE',
             `Cannot start "${instance.id}": another running instance ("${other.id}") is using the same writable profile "${profile.name}".`,
           )
+        }
+      }
+    }
+
+    // Optional pre-start plugin auto-update (only when explicitly enabled in settings).
+    // Runs once before launching DSH (zero resident daemon); transient errors never block startup.
+    let preStartPluginUpdate = null
+    if (!skipPluginAutoUpdate) {
+      const settings = await this.store.readSettings()
+      if (settings.autoUpgradePlugins === true) {
+        try {
+          preStartPluginUpdate = await this.updateInstalledXiaoxingPlugins(instance.id, {
+            dryRun,
+            continueOnError: true,
+            reason: 'pre-start auto-update',
+          })
+        } catch (error) {
+          preStartPluginUpdate = {
+            ok: false,
+            skipped: false,
+            error: safeErrorMessage(error),
+            updated: [],
+            failed: [],
+          }
+          if (!dryRun) {
+            await this.store.appendEvent({
+              level: 'warn',
+              category: 'plugin',
+              instanceId: instance.id,
+              action: 'pre_start_auto_update_failed',
+              message: `Pre-start plugin auto-update failed (continuing startup): ${safeErrorMessage(error)}`,
+            }).catch(() => {})
+          }
         }
       }
     }
@@ -426,6 +470,7 @@ export class GatewayManager {
     return {
       ...startRes,
       instanceId: instance.id,
+      ...(preStartPluginUpdate ? { preStartPluginUpdate } : {}),
       ...(liveStatus?.status ? { status: liveStatus.status } : {}),
       ...(liveStatus?.instance?.runtimeMeta?.lastHealthyAt ? { lastHealthyAt: liveStatus.instance.runtimeMeta.lastHealthyAt } : {}),
     }
@@ -621,6 +666,7 @@ export class GatewayManager {
     operation,
     instanceId,
     targetVersion,
+    channel,
     manifestPath,
     offlineDir,
     registry,
@@ -632,6 +678,9 @@ export class GatewayManager {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: true })
     const { instance, installation, profile } = target
     const impact = await this.previewInstallationImpact(installation.id)
+    const effectiveChannel = channel === 'dev'
+      ? 'dev'
+      : (channel === 'stable' ? 'stable' : (installation.channel === 'dev' ? 'dev' : 'stable'))
 
     let artifactInfo = null
     if (manifestPath) {
@@ -744,7 +793,8 @@ export class GatewayManager {
           })
           return { uninstalled: true, preservedUserData: true }
         } else if (installation.kind === 'web-cli') {
-          const wantedVersion = targetVersion || (operation === 'upgrade' ? 'latest' : installation.version)
+          const defaultUpgradeTag = effectiveChannel === 'dev' ? 'next' : 'latest'
+          const wantedVersion = targetVersion || (operation === 'upgrade' ? defaultUpgradeTag : installation.version)
           const res = await this.platform.installDshWeb({
             installDir: installation.installDir,
             version: wantedVersion,
@@ -762,6 +812,7 @@ export class GatewayManager {
           const res = await this.platform.installDshDesktop({
             downloadDir: join(this.store.stateDir, 'downloads'),
             version: targetVersion || null,
+            channel: effectiveChannel,
             artifactInfo,
             dryRun: false,
           })
@@ -795,6 +846,7 @@ export class GatewayManager {
         await this.store.mutateRegistry(reg => {
           const instl = reg.installations[installation.id]
           instl.version = nextVersion
+          if (channel === 'stable' || channel === 'dev') instl.channel = effectiveChannel
           if (updatedPaths?.installDir) instl.installDir = updatedPaths.installDir
           if (updatedPaths?.executablePath) instl.executablePath = updatedPaths.executablePath
           if (updatedPaths?.cliPath) instl.cliPath = updatedPaths.cliPath
@@ -857,16 +909,33 @@ export class GatewayManager {
   }
 
   /**
+   * Resolve install/update spec for any `@xiaoxing/*` suite plugin.
+   * Never relies on sibling workspace directories.
+   */
+  async resolveSuitePluginSpec(packageName, { gatewaySpec, pluginSpecs = {} } = {}) {
+    if (pluginSpecs && typeof pluginSpecs[packageName] === 'string' && pluginSpecs[packageName].trim()) {
+      return pluginSpecs[packageName].trim()
+    }
+    if (packageName === '@xiaoxing/gateway') {
+      return this.resolveDefaultGatewaySpec(gatewaySpec)
+    }
+    const entry = findXiaoxingCatalogEntry(packageName)
+    return entry?.defaultSpec ?? packageName
+  }
+
+  /**
    * One-command from-scratch setup (`xiaoxing setup`):
    * 1. Initialize standalone manager state store.
-   * 2. Install (or reuse) real DSH Web CLI or verified official Desktop installer.
+   * 2. Install (or reuse) real DSH Web CLI or verified official Desktop installer (stable or dev channel).
    * 3. Register / adopt the local instance (loopback-only default `127.0.0.1` for Web).
-   * 4. Install `@xiaoxing/gateway` into the target profile via official `dsh plugin add`.
-   * 5. Optionally start the instance (`start: true`) and return verified live status.
+   * 4. Install selected `@xiaoxing/*` suite plugins into the target profile via official `dsh plugin add`.
+   * 5. Optionally persist `autoUpgradePlugins` (pre-start check policy).
+   * 6. Optionally start the instance (`start: true`) and return verified live status.
    */
   async bootstrapSetup({
     mode = 'web',
-    version = 'latest',
+    channel,
+    version,
     instanceId,
     displayName,
     profileName,
@@ -874,8 +943,11 @@ export class GatewayManager {
     installDir,
     host = '127.0.0.1',
     port = 3480,
+    plugins,
+    pluginSpecs = {},
     gatewaySpec,
     skipGateway = false,
+    autoUpdatePlugins,
     start = false,
     manifestPath,
     offlineDir,
@@ -888,16 +960,23 @@ export class GatewayManager {
     const resolvedId = instanceId || (resolvedMode === 'desktop' ? 'desktop-main' : 'web-main')
     const resolvedDisplayName = displayName || (resolvedMode === 'desktop' ? 'Xiaoxing DSH Desktop' : 'Xiaoxing DSH Web')
     const resolvedInstallDir = resolve(installDir || join(resolvedDshHome, 'xiaoxing', resolvedMode === 'desktop' ? 'dsh-desktop' : 'dsh-web'))
-    const resolvedGatewaySpec = await this.resolveDefaultGatewaySpec(gatewaySpec)
+    const dshTarget = resolveDshChannelTarget({ channel, version, mode: resolvedMode })
+    const selectedPlugins = resolvePluginSelection(plugins, { skipGateway })
+    const resolvedPluginPlan = []
+    for (const pkgName of selectedPlugins) {
+      const spec = await this.resolveSuitePluginSpec(pkgName, { gatewaySpec, pluginSpecs })
+      resolvedPluginPlan.push({ packageName: pkgName, spec })
+    }
+    const gatewayPlan = resolvedPluginPlan.find(p => p.packageName === '@xiaoxing/gateway') ?? null
 
     const steps = []
     let manifestArtifact = null
-    let requestedVersion = version
-    let manifestHasGateway = false
+    let requestedVersion = dshTarget.requestedVersion
+    let manifestPlugins = {}
 
     if (manifestPath) {
       const loaded = await loadReleaseManifest(manifestPath)
-      manifestHasGateway = Boolean(loaded.manifest.plugins?.['@xiaoxing/gateway'])
+      manifestPlugins = loaded.manifest.plugins && typeof loaded.manifest.plugins === 'object' ? loaded.manifest.plugins : {}
       const artifactKey = resolvedMode === 'desktop'
         ? `${this.platform.platform}-${this.platform.arch}-desktop`
         : 'web-cli'
@@ -941,10 +1020,11 @@ export class GatewayManager {
       })
     } else {
       const existingDesktop = (await this.platform.detectExistingInstallations()).find(i => i.kind === 'desktop')
-      if (existingDesktop && (!requestedVersion || requestedVersion === 'latest' || existingDesktop.version === requestedVersion)) {
+      if (existingDesktop && !dshTarget.explicitVersion && dshTarget.channel === 'stable') {
         dshResult = {
           ok: true,
           reusedExisting: true,
+          channel: dshTarget.channel,
           installDir: existingDesktop.installDir,
           executablePath: existingDesktop.executablePath,
           cliPath: existingDesktop.cliPath,
@@ -953,7 +1033,8 @@ export class GatewayManager {
       } else {
         dshResult = await this.platform.installDshDesktop({
           downloadDir: join(this.store.stateDir, 'downloads'),
-          version: requestedVersion === 'latest' ? null : requestedVersion,
+          version: !dshTarget.explicitVersion || requestedVersion === 'latest' ? null : requestedVersion,
+          channel: dshTarget.channel,
           artifactInfo: manifestArtifact,
           dryRun,
         })
@@ -981,7 +1062,7 @@ export class GatewayManager {
         dshResult,
       }
     }
-    steps.push({ step: 'install_dsh', status: dryRun ? 'preview' : 'ok', mode: resolvedMode, ...dshResult })
+    steps.push({ step: 'install_dsh', status: dryRun ? 'preview' : 'ok', mode: resolvedMode, channel: dshTarget.channel, ...dshResult })
 
     if (dryRun) {
       steps.push({
@@ -989,18 +1070,27 @@ export class GatewayManager {
         status: 'preview',
         instanceId: resolvedId,
         mode: resolvedMode,
+        channel: dshTarget.channel,
         profileName: resolvedProfile,
         dshHome: resolvedDshHome,
         host,
         port,
       })
-      if (!skipGateway) {
+      for (const item of resolvedPluginPlan) {
         steps.push({
-          step: 'install_gateway',
+          step: item.packageName === '@xiaoxing/gateway' ? 'install_gateway' : 'install_plugin',
           status: 'preview',
-          packageName: '@xiaoxing/gateway',
-          spec: resolvedGatewaySpec,
+          packageName: item.packageName,
+          spec: item.spec,
           profileName: resolvedProfile,
+        })
+      }
+      if (typeof autoUpdatePlugins === 'boolean') {
+        steps.push({
+          step: 'configure_auto_update',
+          status: 'preview',
+          autoUpgradePlugins: autoUpdatePlugins,
+          trigger: 'pre-start',
         })
       }
       if (start) {
@@ -1010,11 +1100,13 @@ export class GatewayManager {
         ok: true,
         dryRun: true,
         mode: resolvedMode,
+        channel: dshTarget.channel,
         steps,
         plannedInstance: {
           id: resolvedId,
           displayName: resolvedDisplayName,
           mode: resolvedMode,
+          channel: dshTarget.channel,
           profileName: resolvedProfile,
           dshHome: resolvedDshHome,
           installDir: dshResult.installDir ?? resolvedInstallDir,
@@ -1022,7 +1114,9 @@ export class GatewayManager {
           host,
           port,
         },
-        gatewaySpec: skipGateway ? null : resolvedGatewaySpec,
+        plannedPlugins: resolvedPluginPlan,
+        autoUpgradePlugins: typeof autoUpdatePlugins === 'boolean' ? autoUpdatePlugins : undefined,
+        gatewaySpec: gatewayPlan ? gatewayPlan.spec : null,
       }
     }
 
@@ -1034,6 +1128,7 @@ export class GatewayManager {
         const inst = reg.instances[resolvedId]
         const instl = reg.installations[inst.installationId]
         if (instl) {
+          instl.channel = dshTarget.channel
           if (dshResult.installDir) instl.installDir = dshResult.installDir
           if (dshResult.executablePath) instl.executablePath = dshResult.executablePath
           if (dshResult.cliPath) instl.cliPath = dshResult.cliPath
@@ -1056,6 +1151,7 @@ export class GatewayManager {
         id: resolvedId,
         displayName: resolvedDisplayName,
         mode: resolvedMode,
+        channel: dshTarget.channel,
         source: dshResult.reusedExisting ? 'adopted' : 'managed',
         profileName: resolvedProfile,
         dshHome: resolvedDshHome,
@@ -1069,37 +1165,53 @@ export class GatewayManager {
     }
     steps.push({ step: 'register_instance', status: 'ok', instanceId: registered.instance.id, updatedExisting: Boolean(registered.updatedExisting) })
 
-    // Step 4: Install @xiaoxing/gateway into the profile via official DSH plugin CLI
+    // Step 4: Install selected @xiaoxing/* suite plugins into the profile via official DSH plugin CLI
     let gatewayResult = null
-    if (!skipGateway) {
-      const pluginManifestPath = manifestPath && (manifestHasGateway || !gatewaySpec) ? manifestPath : undefined
-      gatewayResult = await this.manageXiaoxingPlugin({
+    const pluginResults = []
+    for (const item of resolvedPluginPlan) {
+      const hasManifestEntry = Boolean(manifestPlugins[item.packageName])
+      const hasExplicitSpec = Boolean(
+        (item.packageName === '@xiaoxing/gateway' && gatewaySpec)
+        || (pluginSpecs && pluginSpecs[item.packageName]),
+      )
+      const pluginManifestPath = manifestPath && (hasManifestEntry || !hasExplicitSpec) ? manifestPath : undefined
+      const res = await this.manageXiaoxingPlugin({
         action: 'install',
-        packageName: '@xiaoxing/gateway',
-        spec: resolvedGatewaySpec,
+        packageName: item.packageName,
+        spec: item.spec,
         instanceId: registered.instance.id,
         manifestPath: pluginManifestPath,
         offlineDir,
         dryRun: false,
       })
+      if (item.packageName === '@xiaoxing/gateway') gatewayResult = res
+      pluginResults.push({ packageName: item.packageName, spec: item.spec, ok: Boolean(res.ok), result: res })
       steps.push({
-        step: 'install_gateway',
-        status: gatewayResult.ok ? 'ok' : 'error',
-        spec: resolvedGatewaySpec,
-        result: gatewayResult,
+        step: item.packageName === '@xiaoxing/gateway' ? 'install_gateway' : 'install_plugin',
+        status: res.ok ? 'ok' : 'error',
+        packageName: item.packageName,
+        spec: item.spec,
+        result: res,
       })
-      if (!gatewayResult.ok) {
-        return {
-          ok: false,
-          code: gatewayResult.code || 'GATEWAY_INSTALL_FAILED',
-          message: gatewayResult.message || 'DSH installed, but installing @xiaoxing/gateway failed.',
-          steps,
-          instance: registered.instance,
-          installation: registered.installation,
-          profile: registered.profile,
-          gateway: gatewayResult,
-        }
-      }
+    }
+
+    // Step 4b: Persist plugin auto-update preference (pre-start check policy) when specified
+    let savedSettings = null
+    if (typeof autoUpdatePlugins === 'boolean') {
+      savedSettings = await this.store.saveSettings({ autoUpgradePlugins: autoUpdatePlugins })
+      steps.push({
+        step: 'configure_auto_update',
+        status: 'ok',
+        autoUpgradePlugins: savedSettings.autoUpgradePlugins,
+        trigger: 'pre-start',
+      })
+      await this.store.appendEvent({
+        level: 'info',
+        category: 'settings',
+        instanceId: registered.instance.id,
+        action: 'configure_plugin_auto_update',
+        message: `Plugin pre-start auto-update set to ${savedSettings.autoUpgradePlugins ? 'enabled' : 'disabled'}.`,
+      })
     }
 
     // Create an initial non-empty baseline config snapshot once profile files actually exist on disk.
@@ -1125,11 +1237,31 @@ export class GatewayManager {
       }
     } catch {}
 
+    const failedPlugins = pluginResults.filter(p => !p.ok)
+    if (failedPlugins.length > 0) {
+      const primaryFail = failedPlugins[0]
+      const isGatewayOnly = failedPlugins.length === 1 && primaryFail.packageName === '@xiaoxing/gateway'
+      return {
+        ok: false,
+        code: primaryFail.result?.code || (isGatewayOnly ? 'GATEWAY_INSTALL_FAILED' : 'PLUGIN_INSTALL_FAILED'),
+        message: primaryFail.result?.message || `DSH installed, but installing ${failedPlugins.map(f => f.packageName).join(', ')} failed.`,
+        mode: resolvedMode,
+        channel: dshTarget.channel,
+        steps,
+        instance: registered.instance,
+        installation: registered.installation,
+        profile: registered.profile,
+        gateway: gatewayResult,
+        plugins: pluginResults,
+        ...(savedSettings ? { settings: savedSettings } : {}),
+      }
+    }
+
     // Step 5: Optional immediate start
     let startResult = null
     let liveStatus = null
     if (start) {
-      startResult = await this.startInstance(registered.instance.id, { dryRun: false })
+      startResult = await this.startInstance(registered.instance.id, { dryRun: false, skipPluginAutoUpdate: true })
       steps.push({ step: 'start_instance', status: startResult.ok ? 'ok' : 'error', pid: startResult.pid ?? null, logFile: startResult.logFile ?? null })
       if (!startResult.ok) {
         return {
@@ -1171,11 +1303,14 @@ export class GatewayManager {
       ok: true,
       dryRun: false,
       mode: resolvedMode,
+      channel: dshTarget.channel,
       steps,
       instance: liveStatus?.instance ?? registered.instance,
       installation: registered.installation,
       profile: registered.profile,
       gateway: gatewayResult,
+      plugins: pluginResults,
+      ...(savedSettings ? { settings: savedSettings } : {}),
       started: startResult,
       status: liveStatus?.status ?? null,
       nextSteps,
@@ -1253,17 +1388,171 @@ export class GatewayManager {
         if (action === 'install' || action === 'update' || action === 'rollback') {
           const cliRes = await this.platform.runDshPluginCli(installation, profile, ['add', resolvedSpec], { dryRun })
           if (!cliRes.ok) throw makeError('PLUGIN_CLI_FAILED', cliRes.message ?? `dsh plugin add failed (exit ${cliRes.exitCode})`)
+          if (!dryRun) {
+            await this.store.mutateRegistry(reg => {
+              const prof = reg.profiles[profile.id]
+              if (prof) {
+                if (!prof.managedPlugins || typeof prof.managedPlugins !== 'object') prof.managedPlugins = {}
+                prof.managedPlugins[packageName] = {
+                  spec: resolvedSpec,
+                  updatedAt: new Date().toISOString(),
+                }
+              }
+              return reg
+            }).catch(() => {})
+          }
           return { action, packageName, spec: resolvedSpec, cliResult: cliRes }
         }
         if (action === 'uninstall') {
           const cliRes = await this.platform.runDshPluginCli(installation, profile, ['remove', packageName], { dryRun })
           if (!cliRes.ok) throw makeError('PLUGIN_CLI_FAILED', cliRes.message ?? `dsh plugin remove failed (exit ${cliRes.exitCode})`)
+          if (!dryRun) {
+            await this.store.mutateRegistry(reg => {
+              const prof = reg.profiles[profile.id]
+              if (prof?.managedPlugins && typeof prof.managedPlugins === 'object') {
+                delete prof.managedPlugins[packageName]
+              }
+              return reg
+            }).catch(() => {})
+          }
           return { action, packageName, cliResult: cliRes }
         }
         throw makeError('INVALID_ARGUMENT', `Unsupported offline plugin action "${action}". Enable/disable uses live DSH Plugin Manager or profile selection.`)
       },
       verify: verifyHook,
     })
+  }
+
+  /**
+   * Discover and update all installed `@xiaoxing/*` suite plugins for an instance.
+   * Strictly ignores non-`@xiaoxing/*` packages. Used both by `xiaoxing plugin update-all`
+   * and by the optional pre-start auto-update hook when `settings.autoUpgradePlugins === true`.
+   */
+  async updateInstalledXiaoxingPlugins(instanceId, {
+    ifEnabledOnly = false,
+    dryRun = false,
+    continueOnError = true,
+    manifestPath,
+    offlineDir,
+    pluginSpecs = {},
+    reason = 'manual update-all',
+  } = {}) {
+    if (ifEnabledOnly) {
+      const settings = await this.store.readSettings()
+      if (settings.autoUpgradePlugins !== true) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'autoUpgradePlugins is disabled',
+          updated: [],
+          failed: [],
+        }
+      }
+    }
+
+    const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: true })
+    const { instance, profile } = target
+
+    const discovered = new Map()
+    const pkgJson = await readJsonSafe(join(profile.profileDir, 'package.json'))
+    if (pkgJson.exists && !pkgJson.error && pkgJson.value && typeof pkgJson.value === 'object') {
+      for (const field of ['dependencies', 'optionalDependencies']) {
+        const deps = pkgJson.value[field]
+        if (!deps || typeof deps !== 'object') continue
+        for (const [name, depVal] of Object.entries(deps)) {
+          if (!isXiaoxingPackage(name)) continue
+          discovered.set(name, typeof depVal === 'string' ? depVal : null)
+        }
+      }
+    }
+    if (profile.managedPlugins && typeof profile.managedPlugins === 'object') {
+      for (const [name, meta] of Object.entries(profile.managedPlugins)) {
+        if (!isXiaoxingPackage(name)) continue
+        if (!discovered.has(name)) {
+          discovered.set(name, typeof meta?.spec === 'string' ? meta.spec : null)
+        }
+      }
+    }
+
+    if (discovered.size === 0) {
+      return {
+        ok: true,
+        skipped: true,
+        instanceId: instance.id,
+        reason: 'No installed @xiaoxing/* plugins found in profile',
+        updated: [],
+        failed: [],
+      }
+    }
+
+    const updated = []
+    const failed = []
+    for (const [pkgName, depSpec] of discovered.entries()) {
+      let spec = pluginSpecs?.[pkgName]
+      if (!spec) {
+        const recorded = profile.managedPlugins?.[pkgName]?.spec
+        if (typeof recorded === 'string' && recorded.trim()) {
+          const isLocalDir = !/^(?:github:|https?:|git\+|@)/iu.test(recorded.trim())
+          if (!isLocalDir || existsSync(recorded.trim())) {
+            spec = recorded.trim()
+          }
+        }
+      }
+      if (!spec && typeof depSpec === 'string' && /^(?:github:|https?:|git\+)/iu.test(depSpec.trim())) {
+        spec = depSpec.trim()
+      }
+      if (!spec) {
+        spec = await this.resolveSuitePluginSpec(pkgName)
+      }
+
+      try {
+        const txRes = await this.manageXiaoxingPlugin({
+          action: 'update',
+          packageName: pkgName,
+          spec,
+          instanceId: instance.id,
+          manifestPath,
+          offlineDir,
+          dryRun,
+        })
+        if (txRes.ok) {
+          updated.push({ packageName: pkgName, spec, dryRun, txId: txRes.txId ?? null })
+        } else {
+          const failItem = { packageName: pkgName, spec, code: txRes.code ?? 'PLUGIN_UPDATE_FAILED', message: txRes.message ?? 'Update failed' }
+          failed.push(failItem)
+          if (!continueOnError) break
+        }
+      } catch (error) {
+        const failItem = {
+          packageName: pkgName,
+          spec,
+          code: typeof error?.code === 'string' ? error.code : 'PLUGIN_UPDATE_FAILED',
+          message: safeErrorMessage(error),
+        }
+        failed.push(failItem)
+        if (!continueOnError) break
+      }
+    }
+
+    if (!dryRun) {
+      await this.store.appendEvent({
+        level: failed.length > 0 ? 'warn' : 'info',
+        category: 'plugin',
+        instanceId: instance.id,
+        action: 'update_all_plugins',
+        message: `Xiaoxing plugin update (${reason}): ${updated.length} succeeded, ${failed.length} failed.`,
+      }).catch(() => {})
+    }
+
+    return {
+      ok: failed.length === 0,
+      skipped: false,
+      dryRun,
+      instanceId: instance.id,
+      reason,
+      updated,
+      failed,
+    }
   }
 
   // --- Offline Command Config Inspection & Editing ---

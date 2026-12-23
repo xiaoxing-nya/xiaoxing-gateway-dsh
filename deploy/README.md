@@ -5,8 +5,9 @@
 ## 快速开始
 
 - **免克隆远程引导（空机器推荐）**：
-  - Linux / macOS：`curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh -s -- setup --mode web --start`
-  - Windows：`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1))) setup --mode web --start`
+  - Linux / macOS（交互式安装向导）：`curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh`
+  - Windows（交互式安装向导）：`irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1 | iex`
+  - 非交互一键安装：`setup --mode web --channel stable|dev --plugins full|core|<list> [--auto-update-plugins] --start`
 - **Windows（PowerShell）**：
   ```powershell
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\xiaoxing.ps1 --help

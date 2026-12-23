@@ -26,7 +26,7 @@
 
 - **Windows**：`pwsh -File deploy/xiaoxing.ps1 <子命令> [选项]`
 - **Linux / macOS**：`sh deploy/xiaoxing.sh <子命令> [选项]`
-- **从 0 一键部署**：`setup --mode web [--version <ver>] [--gateway-spec <spec>] [--start] [--dry-run]` 自动完成 `init` → 安装 DSH Web CLI（或 Windows x64 已核实官方 `stable.yml` Desktop 安装包）→ 注册回环实例 → 调官方 `dsh plugin add` 装入 `@xiaoxing/gateway` → 可选启动。
+- **交互式安装向导（默认）与从 0 一键部署**：在终端运行 `install.sh` / `install.ps1`（不带参数）或 `xiaoxing setup --interactive` 时，默认进入交互式安装向导，依次引导选择部署形态、DSH 正式版（`stable` -> `latest`/`stable.yml`）或开发版（`dev` -> `next`/`nightly.yml`）、小星三件套插件组合（`full`/`core`/自定义勾选）以及是否开启「实例启动前插件自动更新」。自动化场景可通过 `setup --mode web --channel stable --plugins full [--auto-update-plugins] [--start] [--dry-run]` 或 `XIAOXING_CLI_ONLY=1` 非交互执行；随时可运行 `xiaoxing plugin update-all` 手动批量更新已安装的 `@xiaoxing/*` 插件。
 
 运行时解析顺序：`$env:XIAOXING_NODE` / `XIAOXING_NODE` → 系统 `PATH` 中的 `node` → Desktop 内置可执行文件（仅兜底并配合 `ELECTRON_RUN_AS_NODE=1`）。缺失运行时会退出 `127` 并打印明确引导，不静默失败。
 

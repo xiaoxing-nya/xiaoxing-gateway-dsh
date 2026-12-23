@@ -130,6 +130,7 @@ test('client.js registers module, mounts exact Remote methods, registers setting
   assert.ok(enKeys.includes('settings.recoveryNote.win32_web_login'), 'Task Scheduler note must be localized')
   assert.ok(enKeys.includes('status.reason.current_host_healthy'), 'status reasons must be localized')
   assert.ok(enKeys.includes('diag.checkTitle.CHECK_NODE_RUNTIME'), 'diagnostic check titles must be localized')
+  assert.ok(enKeys.includes('settings.autoUpgradePlugins'), 'pre-start plugin auto-update label must be localized')
   assert.doesNotMatch(source, /label', \{ className: 'xxg-label' \}, 'Search'/u, 'Search label must not be hardcoded')
   assert.match(source, /ctx\.locale\?\.subscribe/u, 'client must subscribe to live locale changes')
 

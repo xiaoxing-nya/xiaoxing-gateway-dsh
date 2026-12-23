@@ -18,6 +18,230 @@ import { pathExists, readJsonSafe } from './fs-atomic.mjs'
 export const REQUIRED_NODE_ENGINE = '^24.22.3 || >=26.13.1'
 
 /**
+ * Canonical DSH release channels offered by the setup wizard & CLI:
+ * - `stable`: official stable channel (Web CLI npm `@latest` / Windows Desktop `stable.yml`)
+ * - `dev`: development preview channel (Web CLI npm `@next` / Windows Desktop `nightly.yml`)
+ */
+export const DSH_RELEASE_CHANNELS = Object.freeze({
+  stable: Object.freeze({
+    id: 'stable',
+    label: 'Stable (正式版)',
+    npmTag: 'latest',
+    desktopFeedChannel: 'stable',
+    description: 'Recommended stable channel (Web: npm @latest / Desktop: stable.yml)',
+  }),
+  dev: Object.freeze({
+    id: 'dev',
+    label: 'Dev / Next (开发版)',
+    npmTag: 'next',
+    desktopFeedChannel: 'nightly',
+    description: 'Development preview channel (Web: npm @next / Desktop: nightly.yml; compatible with ^0.3.0-rc.4 plugins)',
+  }),
+})
+
+/**
+ * Canonical XiaoxingBot suite plugin catalog (strictly `@xiaoxing/*`).
+ * Never depends on sibling workspace paths; defaults point to public GitHub repos
+ * and can be overridden via `--manifest`, `--offline-dir`, or `--gateway-spec`.
+ */
+export const XIAOXING_SUITE_CATALOG = Object.freeze([
+  Object.freeze({
+    id: 'gateway',
+    packageName: '@xiaoxing/gateway',
+    defaultSpec: 'github:xiaoxing-nya/xiaoxing-gateway-dsh',
+    enginesDsh: '^0.3.0-rc.4',
+    title: Object.freeze({ en: 'Xiaoxing Gateway', zh: '小星网关' }),
+    description: Object.freeze({
+      en: 'Local suite management, on-demand diagnostics & repair, and native slash-command hub',
+      zh: '本机套件管理、按需诊断修复与原生命令协调核心',
+    }),
+  }),
+  Object.freeze({
+    id: 'persona-manager',
+    packageName: '@xiaoxing/persona-manager',
+    defaultSpec: 'github:xiaoxing-nya/persona-manager',
+    enginesDsh: '^0.3.0-rc.4',
+    title: Object.freeze({ en: 'Xiaoxing Persona Manager', zh: '小星人格管理' }),
+    description: Object.freeze({
+      en: 'Manage persona groups/files and apply them as same-named DSH Agent presets',
+      zh: '管理多人设分组与人设文件，并一键应用为同名 DSH Agent 预设',
+    }),
+  }),
+  Object.freeze({
+    id: 'api-provider-manager',
+    packageName: '@xiaoxing/api-provider-manager',
+    defaultSpec: 'github:xiaoxing-nya/api-provider-manager',
+    enginesDsh: '^0.3.0-rc.4',
+    title: Object.freeze({ en: 'Xiaoxing API Provider Manager', zh: '小星第三方 API 管理' }),
+    description: Object.freeze({
+      en: 'Onboard custom third-party API providers with model metadata enrichment & live sync',
+      zh: '第三方自定义模型供应商接入、元数据补全与实时模型同步',
+    }),
+  }),
+])
+
+export const XIAOXING_PLUGIN_PRESETS = Object.freeze({
+  full: Object.freeze(['@xiaoxing/gateway', '@xiaoxing/persona-manager', '@xiaoxing/api-provider-manager']),
+  core: Object.freeze(['@xiaoxing/gateway']),
+  none: Object.freeze([]),
+})
+
+const CATALOG_BY_ALIAS = new Map()
+for (const entry of XIAOXING_SUITE_CATALOG) {
+  CATALOG_BY_ALIAS.set(entry.packageName.toLowerCase(), entry)
+  CATALOG_BY_ALIAS.set(entry.id.toLowerCase(), entry)
+}
+CATALOG_BY_ALIAS.set('persona', XIAOXING_SUITE_CATALOG[1])
+CATALOG_BY_ALIAS.set('api', XIAOXING_SUITE_CATALOG[2])
+CATALOG_BY_ALIAS.set('api-manager', XIAOXING_SUITE_CATALOG[2])
+
+/**
+ * Look up one Xiaoxing suite plugin entry by package name or short alias.
+ * @param {string} nameOrAlias
+ */
+export function findXiaoxingCatalogEntry(nameOrAlias) {
+  if (typeof nameOrAlias !== 'string') return null
+  return CATALOG_BY_ALIAS.get(nameOrAlias.trim().toLowerCase()) ?? null
+}
+
+/**
+ * Resolve a channel (`stable` | `dev`) and optional explicit version into concrete Web/Desktop targets.
+ * @param {{ channel?: string, version?: string, mode?: 'web' | 'desktop' }} [options]
+ */
+export function resolveDshChannelTarget({ channel, version, mode = 'web' } = {}) {
+  const cleanChannel = typeof channel === 'string' && channel.trim()
+    ? channel.trim().toLowerCase()
+    : undefined
+  const cleanVersion = typeof version === 'string' && version.trim()
+    ? version.trim()
+    : undefined
+
+  if (cleanChannel && cleanChannel !== 'stable' && cleanChannel !== 'dev') {
+    const err = new Error(`Unsupported DSH release channel "${channel}". Use "stable" or "dev".`)
+    err.code = 'INVALID_ARGUMENT'
+    throw err
+  }
+
+  // If user gave an explicit pinned version or dist-tag (e.g. `0.3.0-rc.5` or `alpha`), preserve it.
+  if (cleanVersion && cleanVersion !== 'latest' && cleanVersion !== 'stable' && cleanVersion !== 'dev' && cleanVersion !== 'next' && cleanVersion !== 'nightly') {
+    const resolvedChannel = cleanChannel ?? (cleanVersion.includes('alpha') || cleanVersion.includes('nightly') ? 'dev' : 'stable')
+    const chMeta = DSH_RELEASE_CHANNELS[resolvedChannel]
+    return {
+      channel: resolvedChannel,
+      npmTag: chMeta.npmTag,
+      desktopFeedChannel: chMeta.desktopFeedChannel,
+      requestedVersion: cleanVersion,
+      explicitVersion: true,
+    }
+  }
+
+  const isDev = cleanChannel === 'dev'
+    || cleanVersion === 'dev'
+    || cleanVersion === 'next'
+    || cleanVersion === 'nightly'
+  const resolvedChannel = isDev ? 'dev' : 'stable'
+  const chMeta = DSH_RELEASE_CHANNELS[resolvedChannel]
+  return {
+    channel: resolvedChannel,
+    npmTag: chMeta.npmTag,
+    desktopFeedChannel: chMeta.desktopFeedChannel,
+    requestedVersion: mode === 'desktop' ? 'latest' : chMeta.npmTag,
+    explicitVersion: false,
+  }
+}
+
+/**
+ * Resolve a plugin selection preset (`full` | `core` | `none`) or custom comma-separated/array list
+ * into canonical `@xiaoxing/*` package names in deterministic install order.
+ *
+ * @param {string | readonly string[] | undefined | null} selection
+ * @param {{ skipGateway?: boolean }} [options]
+ * @returns {string[]}
+ */
+export function resolvePluginSelection(selection, { skipGateway = false } = {}) {
+  if (selection === undefined || selection === null || selection === '') {
+    return skipGateway ? [] : ['@xiaoxing/gateway']
+  }
+  if (typeof selection === 'string') {
+    const trimmed = selection.trim().toLowerCase()
+    if (trimmed in XIAOXING_PLUGIN_PRESETS) {
+      return [...XIAOXING_PLUGIN_PRESETS[trimmed]]
+    }
+    selection = selection.split(',').map(s => s.trim()).filter(Boolean)
+  }
+  if (!Array.isArray(selection)) {
+    const err = new Error('Invalid plugin selection. Use full, core, none, or a comma-separated list of @xiaoxing/* plugins.')
+    err.code = 'INVALID_ARGUMENT'
+    throw err
+  }
+  const selected = new Set()
+  for (const raw of selection) {
+    const token = String(raw || '').trim()
+    if (!token) continue
+    const low = token.toLowerCase()
+    if (low === 'none') return []
+    if (low === 'full') {
+      for (const pkg of XIAOXING_PLUGIN_PRESETS.full) selected.add(pkg)
+      continue
+    }
+    if (low === 'core') {
+      selected.add('@xiaoxing/gateway')
+      continue
+    }
+    const entry = findXiaoxingCatalogEntry(token)
+    if (entry) {
+      selected.add(entry.packageName)
+      continue
+    }
+    if (token.startsWith('@xiaoxing/')) {
+      selected.add(token)
+      continue
+    }
+    const err = new Error(`Unsupported plugin "${token}". Xiaoxing Gateway setup only installs @xiaoxing/* suite plugins (${XIAOXING_SUITE_CATALOG.map(e => e.id).join(', ')}).`)
+    err.code = 'NON_XIAOXING_PLUGIN_FORBIDDEN'
+    throw err
+  }
+  // Keep canonical catalog order (gateway first), followed by any extra @xiaoxing/* packages.
+  const ordered = []
+  for (const entry of XIAOXING_SUITE_CATALOG) {
+    if (selected.has(entry.packageName)) {
+      ordered.push(entry.packageName)
+      selected.delete(entry.packageName)
+    }
+  }
+  for (const extra of selected) ordered.push(extra)
+  return ordered
+}
+
+/**
+ * Best-effort, short-timeout lookup of live npm dist-tags for `@deepseek-ai/dsh`
+ * so interactive setup can display real current versions alongside channel labels.
+ * Gracefully returns `null` offline or on timeout.
+ */
+export async function fetchNpmDshDistTags({ registry, fetchImpl = globalThis.fetch, timeoutMs = 2500 } = {}) {
+  if (typeof fetchImpl !== 'function') return null
+  const base = (typeof registry === 'string' && registry.trim() ? registry.trim() : 'https://registry.npmjs.org').replace(/\/+$/u, '')
+  const url = `${base}/-/package/@deepseek-ai/dsh/dist-tags`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetchImpl(url, { signal: controller.signal })
+    if (!res?.ok) return null
+    const data = await res.json()
+    if (!data || typeof data !== 'object') return null
+    return {
+      latest: typeof data.latest === 'string' ? data.latest : null,
+      next: typeof data.next === 'string' ? data.next : null,
+      alpha: typeof data.alpha === 'string' ? data.alpha : null,
+    }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
  * Parse a SemVer version string including prerelease identifiers (e.g. `0.3.0-rc.4`).
  * @param {string} raw
  * @returns {{ major: number, minor: number, patch: number, prerelease: (string|number)[] } | null}

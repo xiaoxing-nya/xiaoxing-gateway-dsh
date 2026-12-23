@@ -8,11 +8,14 @@
   requiring `git clone`, verifies `deploy\core\cli.mjs`, and optionally forwards
   arguments straight to `deploy\xiaoxing.ps1`.
 .EXAMPLE
-  # Install standalone CLI only:
+  # Interactive guided installation (default: install CLI + choose DSH stable/dev + plugin suite + auto-update):
   irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1 | iex
 .EXAMPLE
-  # One-command from-scratch setup (Web CLI + @xiaoxing/gateway):
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1))) setup --mode web --start
+  # Non-interactive one-command setup (DSH Web + full Xiaoxing suite + start):
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1))) setup --mode web --channel stable --plugins full --start
+.EXAMPLE
+  # Install standalone CLI only (skip interactive setup wizard):
+  $env:XIAOXING_CLI_ONLY = '1'; irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1 | iex
 #>
 [CmdletBinding()]
 param(
@@ -328,20 +331,40 @@ try {
     return $LASTEXITCODE
   }
 
+  $CliOnly = ($env:XIAOXING_CLI_ONLY -eq '1')
+  $NonInteractive = ($env:XIAOXING_NONINTERACTIVE -eq '1' -or $env:CI -eq 'true' -or $env:CI -eq '1')
+  $HasInteractiveConsole = $false
+  if (-not $CliOnly -and -not $NonInteractive) {
+    try {
+      $HasInteractiveConsole = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected)
+    } catch {
+      $HasInteractiveConsole = $false
+    }
+  }
+  if ($HasInteractiveConsole) {
+    Write-Info "Starting interactive installation wizard..."
+    & $Runner setup --interactive
+    return $LASTEXITCODE
+  }
+
+  if (-not $CliOnly) {
+    Write-Info "No interactive console detected (or non-interactive mode active); standalone CLI is installed."
+  }
+
   $DisplayCmd = if ($ShimCreated) { 'xiaoxing' } else { "& `"$Runner`"" }
   [Console]::Error.WriteLine(@"
 
 XiaoxingBot Gateway standalone CLI is ready!
 Run one of the following commands to continue:
 
-  # Preview a full from-scratch Web setup (no files/processes modified):
-  $DisplayCmd setup --mode web --dry-run
+  # Launch the interactive installation wizard (choose DSH stable/dev, plugin suite & auto-update):
+  $DisplayCmd setup --interactive
 
-  # Install DSH Web + register loopback instance + install @xiaoxing/gateway + start:
-  $DisplayCmd setup --mode web --start
+  # Non-interactive setup (DSH Web stable + full Xiaoxing suite + start):
+  $DisplayCmd setup --mode web --channel stable --plugins full --start
 
   # Preview Windows Desktop installation from verified official feed:
-  $DisplayCmd setup --mode desktop --dry-run
+  $DisplayCmd setup --mode desktop --channel stable --plugins full --dry-run
 
   # Discover existing DSH installations (read-only):
   $DisplayCmd discover

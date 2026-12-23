@@ -20,6 +20,14 @@ import { createInterface } from 'node:readline/promises'
 import { pathToFileURL } from 'node:url'
 import { GatewayManager } from './manager.mjs'
 import { safeErrorMessage } from './redact.mjs'
+import {
+  checkDshCompatibility,
+  checkNodeCompatibility,
+  DSH_RELEASE_CHANNELS,
+  fetchNpmDshDistTags,
+  resolvePluginSelection,
+  XIAOXING_SUITE_CATALOG,
+} from './release.mjs'
 
 const HELP_TEXT = `XiaoxingBot Gateway V1 — Standalone Local Suite Manager
 
@@ -38,8 +46,10 @@ Global Options:
   -h, --help            Show this help
 
 Commands:
-  setup [--mode web|desktop] [--version <ver>] [--gateway-spec <spec>] [--start]
-                                            One-command setup from zero (install DSH + register + @xiaoxing/gateway)
+  setup [--interactive] [--mode web|desktop] [--channel stable|dev] [--version <ver>]
+        [--plugins full|core|none|<list>] [--auto-update-plugins | --no-auto-update-plugins]
+        [--gateway-spec <spec>] [--start]
+                                            Guided wizard or one-command setup (DSH + Xiaoxing plugins)
   init                                      Initialize standalone manager state store
   discover                                  Discover existing DSH Desktop/Web installations (read-only)
   instance list                             List registered instances
@@ -52,9 +62,10 @@ Commands:
   autostart disable                         Disable managed OS autostart
   autostart repair                          Re-register managed OS autostart entry
   dsh impact                                Preview affected instances for the shared Installation
-  dsh install|upgrade|set-version|rollback|uninstall [--version <ver>]
+  dsh install|upgrade|set-version|rollback|uninstall [--channel stable|dev] [--version <ver>]
                                             Manage DSH host installation (CLI-only, never exposed in UI)
   plugin install|update|rollback|uninstall <@xiaoxing/pkg> [--spec <spec>]
+  plugin update-all [--if-enabled]
                                             Manage Xiaoxing suite plugins via official DSH CLI
   commands list|conflicts                   Inspect profile command config offline (marks live status unknown)
   doctor check [--full]                     Run on-demand diagnostics
@@ -79,11 +90,16 @@ export function parseCliArgs(argv) {
     yes: false,
     help: false,
     full: false,
+    interactive: false,
+    ifEnabled: false,
     instance: undefined,
     stateDir: undefined,
     offlineDir: undefined,
     manifest: undefined,
     mode: undefined,
+    channel: undefined,
+    plugins: undefined,
+    autoUpdatePlugins: undefined,
     profile: undefined,
     dshHome: undefined,
     installDir: undefined,
@@ -112,6 +128,8 @@ export function parseCliArgs(argv) {
     ['--offline-dir', 'offlineDir'],
     ['--manifest', 'manifest'],
     ['--mode', 'mode'],
+    ['--channel', 'channel'],
+    ['--plugins', 'plugins'],
     ['--profile', 'profile'],
     ['--dsh-home', 'dshHome'],
     ['--install-dir', 'installDir'],
@@ -139,6 +157,10 @@ export function parseCliArgs(argv) {
     else if (token === '--yes' || token === '-y') flags.yes = true
     else if (token === '--help' || token === '-h') flags.help = true
     else if (token === '--full') flags.full = true
+    else if (token === '--interactive' || token === '-i') flags.interactive = true
+    else if (token === '--if-enabled') flags.ifEnabled = true
+    else if (token === '--auto-update-plugins') flags.autoUpdatePlugins = true
+    else if (token === '--no-auto-update-plugins') flags.autoUpdatePlugins = false
     else if (token === '--skip-gateway') flags.skipGateway = true
     else if (token === '--start') flags.start = true
     else if (valueFlags.has(token)) {
@@ -199,9 +221,36 @@ export async function runCliCommand(argv, options = {}) {
     let data
     switch (cmd) {
       case 'setup':
+        if (
+          flags.interactive
+          || (
+            options.interactiveTty === true
+            && !flags.json
+            && !flags.yes
+            && !flags.dryRun
+            && !flags.mode
+            && !flags.channel
+            && !flags.version
+            && flags.plugins === undefined
+            && !flags.skipGateway
+            && !flags.start
+            && !flags.manifest
+            && !flags.gatewaySpec
+            && !flags.dshHome
+          )
+        ) {
+          return {
+            exitCode: 0,
+            needsSetupWizard: true,
+            flags,
+            data: { ok: true, interactive: true },
+            text: '',
+          }
+        }
         data = await manager.bootstrapSetup({
           mode: flags.mode === 'desktop' ? 'desktop' : 'web',
-          version: flags.version || 'latest',
+          channel: flags.channel,
+          version: flags.version,
           instanceId: flags.id || flags.instance,
           displayName: flags.displayName,
           profileName: flags.profile,
@@ -209,8 +258,10 @@ export async function runCliCommand(argv, options = {}) {
           installDir: flags.installDir,
           host: flags.host || '127.0.0.1',
           port: flags.port ? Number(flags.port) : 3480,
+          plugins: flags.plugins,
           gatewaySpec: flags.gatewaySpec,
           skipGateway: flags.skipGateway,
+          autoUpdatePlugins: flags.autoUpdatePlugins,
           start: flags.start,
           manifestPath: flags.manifest,
           offlineDir: flags.offlineDir,
@@ -287,6 +338,7 @@ export async function runCliCommand(argv, options = {}) {
             operation: sub,
             instanceId: flags.instance,
             targetVersion: flags.version,
+            channel: flags.channel,
             manifestPath: flags.manifest,
             offlineDir: flags.offlineDir,
             registry: flags.registry,
@@ -298,8 +350,17 @@ export async function runCliCommand(argv, options = {}) {
         break
       }
       case 'plugin': {
+        if (sub === 'update-all') {
+          data = await manager.updateInstalledXiaoxingPlugins(flags.instance, {
+            ifEnabledOnly: flags.ifEnabled,
+            dryRun: flags.dryRun,
+            manifestPath: flags.manifest,
+            offlineDir: flags.offlineDir,
+          })
+          break
+        }
         if (!['install', 'update', 'rollback', 'uninstall'].includes(sub) || !arg3) {
-          throw new Error('Usage: plugin <install|update|rollback|uninstall> <@xiaoxing/pkg> [--spec <spec>]')
+          throw new Error('Usage: plugin <install|update|rollback|uninstall> <@xiaoxing/pkg> [--spec <spec>] | plugin update-all [--if-enabled]')
         }
         data = await manager.manageXiaoxingPlugin({
           action: sub,
@@ -400,23 +461,51 @@ function formatHumanSummary(cmd, sub, data) {
   if (cmd === 'setup') {
     const lines = [
       data.dryRun
-        ? `Setup Preview (${data.mode})`
-        : `Setup Complete (${data.mode})`,
+        ? `Setup Preview (${data.mode}, channel=${data.channel ?? 'stable'})`
+        : (data.ok === false
+          ? `Setup Incomplete (${data.mode}, channel=${data.channel ?? 'stable'}): ${data.message ?? data.code ?? 'error'}`
+          : `Setup Complete (${data.mode}, channel=${data.channel ?? 'stable'})`),
     ]
     const inst = data.instance ?? data.plannedInstance
     if (inst) {
       lines.push(`Instance: ${inst.displayName} (${inst.id}) | Profile: ${data.profile?.name ?? inst.profileName}`)
-      lines.push(`DSH Version: ${data.installation?.version ?? inst.version ?? 'latest'}`)
+      lines.push(`DSH Version: ${data.installation?.version ?? inst.version ?? 'latest'} (channel: ${data.channel ?? inst.channel ?? 'stable'})`)
+      if (inst.mode === 'web' && (inst.launchConfig?.port || inst.port)) {
+        const h = inst.launchConfig?.host ?? inst.host ?? '127.0.0.1'
+        const p = inst.launchConfig?.port ?? inst.port
+        lines.push(`Web Address: http://${h}:${p}`)
+      }
+    }
+    const pluginAutoVal = data.settings?.autoUpgradePlugins ?? data.autoUpgradePlugins
+    if (typeof pluginAutoVal === 'boolean') {
+      lines.push(`Plugin Auto-Update (pre-start): ${pluginAutoVal ? 'enabled' : 'disabled'}`)
     }
     if (Array.isArray(data.steps)) {
       for (const s of data.steps) {
-        lines.push(`- ${s.step}: ${s.status}${s.version ? ` (${s.version})` : ''}${s.pid ? ` (pid=${s.pid})` : ''}`)
+        const extra = [
+          s.packageName ? s.packageName : '',
+          s.version ? `v${s.version}` : '',
+          s.pid ? `pid=${s.pid}` : '',
+          typeof s.autoUpgradePlugins === 'boolean' ? (s.autoUpgradePlugins ? 'enabled' : 'disabled') : '',
+        ].filter(Boolean).join(', ')
+        lines.push(`- ${s.step}: ${s.status}${extra ? ` (${extra})` : ''}`)
       }
     }
     if (Array.isArray(data.nextSteps) && data.nextSteps.length > 0) {
       lines.push('Next steps:')
       for (const n of data.nextSteps) lines.push(`  ${n}`)
     }
+    return lines.join('\n')
+  }
+  if (cmd === 'plugin' && sub === 'update-all') {
+    if (data.skipped) {
+      return `Plugin update-all skipped: ${data.reason ?? 'nothing to update'}`
+    }
+    const lines = [
+      `Xiaoxing Plugin Update (${data.dryRun ? 'dry-run' : 'live'}): ${data.updated?.length ?? 0} succeeded, ${data.failed?.length ?? 0} failed`,
+    ]
+    for (const u of data.updated ?? []) lines.push(`- [OK] ${u.packageName} (${u.spec})`)
+    for (const f of data.failed ?? []) lines.push(`- [FAIL] ${f.packageName}: ${f.message}`)
     return lines.join('\n')
   }
   if (cmd === 'status' && data.status) {
@@ -447,13 +536,308 @@ function formatHumanSummary(cmd, sub, data) {
   return JSON.stringify(data, null, 2)
 }
 
+function parseYesNo(answer, defaultValue) {
+  const clean = String(answer ?? '').trim().toLowerCase()
+  if (!clean) return defaultValue
+  if (['y', 'yes', '1', 'true', '是', '好', '开启'].includes(clean)) return true
+  if (['n', 'no', '0', 'false', '否', '不', '关闭'].includes(clean)) return false
+  return null
+}
+
+/**
+ * Interactive guided installation wizard invoked by default from `install.sh` / `install.ps1`
+ * (when attached to a terminal) or via `xiaoxing setup --interactive`.
+ *
+ * Guides the user through:
+ * 1. Deployment mode (Web vs verified Desktop, auto-selecting Web when Desktop feed is unavailable)
+ * 2. DSH release channel (正式版 stable -> latest/stable.yml vs 开发版 dev -> next/nightly.yml, or custom)
+ * 3. Xiaoxing suite plugin combination (full 3-plugin suite / core gateway / custom / none)
+ * 4. Plugin auto-update policy (pre-start check before launching instance; no resident daemon)
+ * 5. Listening port (Web) & immediate start confirmation + optional dry-run preview
+ */
+export async function runSetupWizard(options = {}) {
+  const flags = options.flags ?? {}
+  const manager = options.manager ?? new GatewayManager({ stateDir: flags.stateDir })
+  const write = options.write ?? (line => console.log(line))
+  const fetchDistTags = options.fetchDistTags ?? fetchNpmDshDistTags
+
+  let ownRl = null
+  let ask = options.ask
+  if (typeof ask !== 'function') {
+    if (!process.stdin.isTTY) {
+      const msg = 'Interactive setup requires a terminal (TTY). Run non-interactively instead, e.g.: xiaoxing setup --mode web --channel stable --plugins full --start'
+      return {
+        exitCode: 2,
+        data: { ok: false, code: 'INTERACTIVE_TTY_REQUIRED', message: msg },
+        text: msg,
+      }
+    }
+    ownRl = createInterface({ input: process.stdin, output: process.stdout })
+    ask = prompt => ownRl.question(prompt)
+  }
+
+  try {
+    const caps = manager.platform.getCapabilities()
+    const nodeCompat = checkNodeCompatibility(process.versions.node)
+    const discovery = await manager.discoverExisting().catch(() => ({ discovered: [] }))
+    const discoveredDesktop = (discovery.discovered ?? []).find(d => d.kind === 'desktop') ?? null
+    const discoveredWeb = (discovery.discovered ?? []).find(d => d.kind === 'web-cli') ?? null
+    const existingList = (await manager.store.isInitialized())
+      ? (await manager.listInstances().catch(() => ({ instances: [] }))).instances
+      : []
+
+    write('')
+    write('============================================================')
+    write('  小星Bot 网关 · 交互式安装向导 (XiaoxingBot Setup Wizard)')
+    write('============================================================')
+    write(`当前系统: ${caps.platform}/${caps.arch} | Node.js: v${process.versions.node}${nodeCompat.compatible ? '' : ` (⚠ 建议 ${nodeCompat.requiredRange})`}`)
+    if (discoveredDesktop || discoveredWeb) {
+      const found = [
+        discoveredDesktop ? `Desktop (${discoveredDesktop.version})` : null,
+        discoveredWeb ? `Web CLI (${discoveredWeb.version})` : null,
+      ].filter(Boolean).join(', ')
+      write(`检测到已有 DSH 安装: ${found}`)
+    }
+    if (existingList.length > 0) {
+      write(`已登记托管实例: ${existingList.map(i => `${i.id}(${i.mode})`).join(', ')}`)
+    }
+
+    // --- Step 1: Deployment mode ---
+    let mode = flags.mode === 'desktop' ? 'desktop' : (flags.mode === 'web' ? 'web' : null)
+    const desktopViable = Boolean(caps.desktopFeed?.verified || discoveredDesktop)
+    if (!mode) {
+      if (desktopViable) {
+        write('')
+        write('[1/5] 选择部署形态:')
+        write('  1) Web 服务模式（推荐：自动安装管理 @deepseek-ai/dsh，本机 127.0.0.1 访问） [默认]')
+        write(`  2) Desktop 桌面版（${discoveredDesktop ? `接入已有桌面版 ${discoveredDesktop.version}` : '官方校验安装包'}）`)
+        while (!mode) {
+          const ans = (await ask('请选择 [1-2，直接回车选 1]: ')).trim()
+          if (!ans || ans === '1' || ans.toLowerCase() === 'web') mode = 'web'
+          else if (ans === '2' || ans.toLowerCase() === 'desktop') mode = 'desktop'
+          else write('  请输入 1 或 2。')
+        }
+      } else {
+        mode = 'web'
+        write('')
+        write(`[1/5] 部署形态: 自动选择 Web 服务模式（${caps.platform}/${caps.arch} 无已验证官方桌面自动安装源）。`)
+      }
+    }
+
+    // --- Step 2: DSH Release Channel (正式版 / 开发版) ---
+    let channel = flags.channel === 'dev' ? 'dev' : (flags.channel === 'stable' ? 'stable' : null)
+    let customVersion = flags.version
+    let distTags = null
+    if (mode === 'web' && !customVersion) {
+      distTags = await fetchDistTags({ registry: flags.registry }).catch(() => null)
+    }
+    if (!channel && !customVersion) {
+      const stableVerHint = mode === 'web'
+        ? (distTags?.latest ? `，当前 ${distTags.latest}` : '')
+        : '（官方 stable.yml）'
+      const devVerHint = mode === 'web'
+        ? (distTags?.next ? `，当前 ${distTags.next}` : '')
+        : '（官方 nightly.yml）'
+      write('')
+      write('[2/5] 选择 DeepSeek Harness (DSH) 版本通道:')
+      write(`  1) 正式版 (${DSH_RELEASE_CHANNELS.stable.id} -> ${mode === 'web' ? 'npm @latest' : 'stable.yml'}${stableVerHint}) [推荐/默认]`)
+      write(`  2) 开发版 (${DSH_RELEASE_CHANNELS.dev.id} -> ${mode === 'web' ? 'npm @next' : 'nightly.yml'}${devVerHint}，兼容当前小星插件 ^0.3.0-rc.4)`)
+      write('  3) 手动指定版本号 / dist-tag（如 0.3.0-rc.5 或 alpha）')
+      while (!channel && !customVersion) {
+        const ans = (await ask('请选择 [1-3，直接回车选 1]: ')).trim()
+        if (!ans || ans === '1' || ans.toLowerCase() === 'stable') {
+          channel = 'stable'
+        } else if (ans === '2' || ans.toLowerCase() === 'dev' || ans.toLowerCase() === 'next') {
+          channel = 'dev'
+        } else if (ans === '3') {
+          const rawVer = (await ask('请输入目标 DSH 版本号或标签（直接回车返回重选）: ')).trim()
+          if (!rawVer) continue
+          const resolvedTagVer = rawVer === 'alpha' && distTags?.alpha ? distTags.alpha : rawVer
+          const isKnownIncompat = rawVer === 'alpha' || (checkDshCompatibility(resolvedTagVer, '^0.3.0-rc.4').compatible === false && /^\d+\.\d+\.\d+/u.test(resolvedTagVer))
+          if (isKnownIncompat) {
+            write(`  ⚠ 提示：所选版本 "${rawVer}"${resolvedTagVer !== rawVer ? ` (${resolvedTagVer})` : ''} 可能不满足当前小星插件的 engines.dsh (^0.3.0-rc.4)，安装小星插件时可能被版本门禁拒绝。`)
+            const proceed = parseYesNo(await ask('  仍要使用此版本吗？[y/N]: '), false)
+            if (!proceed) continue
+          }
+          customVersion = rawVer
+          channel = rawVer.includes('alpha') || rawVer === 'next' || rawVer === 'nightly' ? 'dev' : 'stable'
+        } else {
+          write('  请输入 1、2 或 3。')
+        }
+      }
+    }
+    if (!channel) channel = 'stable'
+
+    // --- Step 3: Xiaoxing Suite Plugin Combination ---
+    let selectedPlugins = null
+    if (flags.plugins !== undefined) {
+      selectedPlugins = resolvePluginSelection(flags.plugins, { skipGateway: flags.skipGateway })
+    } else if (flags.skipGateway) {
+      selectedPlugins = []
+    } else {
+      write('')
+      write('[3/5] 选择需要安装的小星插件组合（仅 @xiaoxing/* 套件，通过官方 dsh plugin add 安装）:')
+      write('  1) 完整小星套件（推荐）：小星网关 + 人格管理 + 第三方 API 管理 [默认]')
+      for (const entry of XIAOXING_SUITE_CATALOG) {
+        write(`       · ${entry.title.zh} (${entry.packageName}) — ${entry.description.zh}`)
+      }
+      write('  2) 仅核心网关：@xiaoxing/gateway')
+      write('  3) 自定义勾选小星三件套（逐个选择）')
+      write('  4) 暂不安装插件（仅部署 DSH 宿主）')
+      while (!selectedPlugins) {
+        const ans = (await ask('请选择 [1-4，直接回车选 1]: ')).trim()
+        if (!ans || ans === '1' || ans.toLowerCase() === 'full') {
+          selectedPlugins = resolvePluginSelection('full')
+        } else if (ans === '2' || ans.toLowerCase() === 'core') {
+          selectedPlugins = resolvePluginSelection('core')
+        } else if (ans === '4' || ans.toLowerCase() === 'none') {
+          selectedPlugins = []
+        } else if (ans === '3' || ans.toLowerCase() === 'custom') {
+          const chosen = []
+          for (const entry of XIAOXING_SUITE_CATALOG) {
+            let yn = null
+            while (yn === null) {
+              yn = parseYesNo(await ask(`  安装 ${entry.title.zh} (${entry.packageName})？[Y/n]: `), true)
+              if (yn === null) write('    请输入 y 或 n。')
+            }
+            if (yn) chosen.push(entry.packageName)
+          }
+          selectedPlugins = chosen
+        } else {
+          write('  请输入 1、2、3 或 4。')
+        }
+      }
+    }
+
+    // --- Step 4: Plugin Auto-Update Policy (Pre-Start Check) ---
+    let autoUpdatePlugins = typeof flags.autoUpdatePlugins === 'boolean' ? flags.autoUpdatePlugins : null
+    if (autoUpdatePlugins === null) {
+      write('')
+      write('[4/5] 是否开启小星插件自动更新？')
+      write('  说明：开启后仅在每次通过 xiaoxing 启动实例前自动检查更新已安装的 @xiaoxing/* 插件')
+      write('        （带配置快照与回退保护，离线失败不阻塞启动；无常驻守护进程，也不会自动升级 DSH 本体）。')
+      while (autoUpdatePlugins === null) {
+        autoUpdatePlugins = parseYesNo(await ask('开启实例启动前插件自动更新？[y/N，直接回车关闭]: '), false)
+        if (autoUpdatePlugins === null) write('  请输入 y 或 n。')
+      }
+    }
+
+    // --- Step 5: Port & Immediate Start ---
+    let port = flags.port ? Number(flags.port) : 3480
+    if (mode === 'web' && !flags.port) {
+      write('')
+      while (true) {
+        const rawPort = (await ask(`[5/5] Web 本机回环监听端口 (127.0.0.1，直接回车默认 ${port}): `)).trim()
+        if (!rawPort) break
+        const num = Number(rawPort)
+        if (Number.isInteger(num) && num >= 1024 && num <= 65535) {
+          port = num
+          break
+        }
+        write('  请输入 1024–65535 之间的有效整数端口。')
+      }
+    } else {
+      write('')
+      write(`[5/5] 启动设置（${mode === 'web' ? `127.0.0.1:${port}` : 'Desktop 桌面版'}）`)
+    }
+
+    let startNow = flags.start ? true : null
+    if (startNow === null) {
+      while (startNow === null) {
+        startNow = parseYesNo(await ask('安装完成后立即启动 DSH 实例？[Y/n，直接回车立即启动]: '), true)
+        if (startNow === null) write('  请输入 y 或 n。')
+      }
+    }
+
+    // --- Summary & Confirmation ---
+    const channelLabel = customVersion
+      ? `自定义版本 (${customVersion})`
+      : (channel === 'dev'
+        ? `开发版 (dev -> ${mode === 'web' ? `npm @next${distTags?.next ? `, ${distTags.next}` : ''}` : 'nightly.yml'})`
+        : `正式版 (stable -> ${mode === 'web' ? `npm @latest${distTags?.latest ? `, ${distTags.latest}` : ''}` : 'stable.yml'})`)
+
+    write('')
+    write('==================== 安装配置确认 ====================')
+    write(`  部署形态     : ${mode === 'web' ? `Web 服务模式 (http://127.0.0.1:${port})` : 'Desktop 桌面版'}`)
+    write(`  DSH 版本通道 : ${channelLabel}`)
+    write(`  安装插件组合 : ${selectedPlugins.length > 0 ? selectedPlugins.join(', ') : '（无，仅安装 DSH 宿主）'}`)
+    write(`  插件自动更新 : ${autoUpdatePlugins ? '开启（实例启动前自动检查更新）' : '关闭（仅手动更新）'}`)
+    write(`  安装后启动   : ${startNow ? '是' : '否'}`)
+    write('======================================================')
+
+    let runDryFirst = Boolean(flags.dryRun)
+    if (!flags.yes && !flags.dryRun) {
+      let decision = null
+      while (!decision) {
+        const confirmAns = (await ask('确认开始安装？[Y=开始安装 / d=仅预览(dry-run) / n=取消，直接回车开始]: ')).trim().toLowerCase()
+        if (!confirmAns || confirmAns === 'y' || confirmAns === 'yes') decision = 'apply'
+        else if (confirmAns === 'd' || confirmAns === 'dry' || confirmAns === 'dry-run') decision = 'dry-run'
+        else if (confirmAns === 'n' || confirmAns === 'no' || confirmAns === 'q') decision = 'cancel'
+        else write('  请输入 Y、d 或 n。')
+      }
+      if (decision === 'cancel') {
+        write('已取消安装。随时可运行 `xiaoxing setup --interactive` 重新启动安装向导。')
+        return { exitCode: 0, cancelled: true, data: { ok: true, cancelled: true }, text: '' }
+      }
+      runDryFirst = decision === 'dry-run'
+    }
+
+    const setupParams = {
+      mode,
+      channel,
+      version: customVersion,
+      instanceId: flags.id || flags.instance,
+      displayName: flags.displayName,
+      profileName: flags.profile,
+      dshHome: flags.dshHome,
+      installDir: flags.installDir,
+      host: flags.host || '127.0.0.1',
+      port,
+      plugins: selectedPlugins,
+      gatewaySpec: flags.gatewaySpec,
+      autoUpdatePlugins,
+      start: startNow,
+      manifestPath: flags.manifest,
+      offlineDir: flags.offlineDir,
+      registry: flags.registry,
+    }
+
+    if (runDryFirst) {
+      const preview = await manager.bootstrapSetup({ ...setupParams, dryRun: true })
+      write('')
+      write(formatHumanSummary('setup', undefined, preview))
+      if (flags.dryRun) {
+        return { exitCode: preview.ok ? 0 : 1, data: preview, text: '' }
+      }
+      const proceedReal = parseYesNo(await ask('\n预览完成，是否立即执行真实安装？[y/N]: '), false)
+      if (!proceedReal) {
+        write('已仅完成预览，未改动任何文件。')
+        return { exitCode: 0, cancelled: true, data: preview, text: '' }
+      }
+    }
+
+    write('')
+    write('正在执行安装，请稍候…')
+    const result = await manager.bootstrapSetup({ ...setupParams, dryRun: false })
+    write('')
+    write(formatHumanSummary('setup', undefined, result))
+    return {
+      exitCode: result.ok ? 0 : 1,
+      data: result,
+      text: '',
+    }
+  } finally {
+    if (ownRl) ownRl.close()
+  }
+}
+
 async function runInteractiveMenu(stateDir) {
   const manager = new GatewayManager({ stateDir })
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   try {
     while (true) {
       console.log('\n=== XiaoxingBot Gateway V1 — Local Suite Manager ===')
-      console.log('1) Setup from scratch (Web CLI + @xiaoxing/gateway, dry-run preview)')
+      console.log('1) Guided installation wizard (DSH channel + Xiaoxing plugin suite + auto-update)')
       console.log('2) Discover existing DSH installations')
       console.log('3) List instances')
       console.log('4) Show instance status')
@@ -463,8 +847,15 @@ async function runInteractiveMenu(stateDir) {
       console.log('0) Exit')
       const choice = (await rl.question('\nSelect an option [0-7]: ')).trim()
       if (choice === '0' || choice.toLowerCase() === 'q') break
+      if (choice === '1') {
+        await runSetupWizard({
+          manager,
+          ask: prompt => rl.question(prompt),
+          write: line => console.log(line),
+        })
+        continue
+      }
       const mapping = {
-        '1': ['setup', '--mode', 'web', '--dry-run'],
         '2': ['discover'],
         '3': ['instance', 'list'],
         '4': ['status'],
@@ -488,7 +879,12 @@ async function runInteractiveMenu(stateDir) {
 const isMain = Boolean(process.argv[1]) && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
 if (isMain) {
   const argv = process.argv.slice(2)
-  const res = await runCliCommand(argv)
+  const res = await runCliCommand(argv, { interactiveTty: Boolean(process.stdin.isTTY && process.stdout.isTTY) })
+  if (res.needsSetupWizard) {
+    const wizRes = await runSetupWizard({ flags: res.flags })
+    if (wizRes.text) console.log(wizRes.text)
+    process.exit(wizRes.exitCode)
+  }
   if (res.needsInteractiveMenu && process.stdin.isTTY && process.stdout.isTTY) {
     const parsed = parseCliArgs(argv)
     await runInteractiveMenu(parsed.flags.stateDir)

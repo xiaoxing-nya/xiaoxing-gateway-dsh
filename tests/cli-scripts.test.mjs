@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { parseCliArgs, runCliCommand } from '../deploy/core/cli.mjs'
+import { parseCliArgs, runCliCommand, runSetupWizard } from '../deploy/core/cli.mjs'
 import { GatewayManager } from '../deploy/core/manager.mjs'
 import { createPlatformAdapter } from '../deploy/core/platform.mjs'
 
@@ -152,6 +152,14 @@ test('install.sh and install.ps1 remote bootstrappers use LF, pass syntax check,
   assert.match(ps1Text, /-ge 3/)
   assert.match(ps1Text, /xiaoxing\.cmd/)
   assert.match(ps1Text, /XIAOXING_NO_MODIFY_PATH/)
+  // Default no-arg path launches interactive setup wizard cleanly (with /dev/tty on Unix & console check on Windows)
+  assert.match(shText, /setup --interactive/)
+  assert.match(shText, /\/dev\/tty/)
+  assert.match(shText, /XIAOXING_CLI_ONLY/)
+  assert.match(shText, /main "\$@"/)
+  assert.match(ps1Text, /setup --interactive/)
+  assert.match(ps1Text, /IsInputRedirected/)
+  assert.match(ps1Text, /XIAOXING_CLI_ONLY/)
 
   // Verify xiaoxing.sh resolves symlinks and discovers managed portable Node runtime
   const xiaoxingShText = await readFile(join(ROOT, 'deploy', 'xiaoxing.sh'), 'utf8')
@@ -180,6 +188,20 @@ test('install.sh and install.ps1 remote bootstrappers use LF, pass syntax check,
   assert.equal(parsedSetup.flags.start, true)
   assert.equal(parsedSetup.flags.dryRun, true)
 
+  const parsedNew = parseCliArgs(['setup', '--interactive', '--channel', 'dev', '--plugins', 'full', '--auto-update-plugins'])
+  assert.equal(parsedNew.flags.interactive, true)
+  assert.equal(parsedNew.flags.channel, 'dev')
+  assert.equal(parsedNew.flags.plugins, 'full')
+  assert.equal(parsedNew.flags.autoUpdatePlugins, true)
+
+  const parsedNoAuto = parseCliArgs(['setup', '--no-auto-update-plugins'])
+  assert.equal(parsedNoAuto.flags.autoUpdatePlugins, false)
+
+  const parsedUpdateAll = parseCliArgs(['plugin', 'update-all', '--if-enabled', '--dry-run'])
+  assert.deepEqual(parsedUpdateAll.positionals, ['plugin', 'update-all'])
+  assert.equal(parsedUpdateAll.flags.ifEnabled, true)
+  assert.equal(parsedUpdateAll.flags.dryRun, true)
+
   const dir = await mkdtemp(join(tmpdir(), 'xxgw-cli-setup-'))
   try {
     const manager = new GatewayManager({
@@ -191,6 +213,93 @@ test('install.sh and install.ps1 remote bootstrappers use LF, pass syntax check,
     assert.equal(res.data.ok, true)
     assert.equal(res.data.dryRun, true)
     assert.equal(res.data.plannedInstance.id, 'web-main')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Interactive setup wizard guides DSH channel, Xiaoxing plugin suite, and pre-start auto-update choices', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xxgw-cli-wizard-'))
+  try {
+    const dshHome = join(dir, 'dsh-home')
+    const stateDir = join(dir, 'state')
+    const installedSpecs = []
+    let startedPid = null
+    let installedWebVersion = null
+
+    const platform = createPlatformAdapter({
+      platform: 'linux',
+      arch: 'x64',
+      async checkExecutableExists() { return true },
+      async detectExistingInstallations() { return [] },
+      async installDshWeb({ installDir, version }) {
+        installedWebVersion = version
+        const exe = join(installDir, 'node_modules', '.bin', 'dsh')
+        return { ok: true, installDir, executablePath: exe, cliPath: exe, version: version === 'next' ? '0.3.0-rc.5' : '0.3.0-rc.4' }
+      },
+      async runDshPluginCli(_instl, prof, args) {
+        installedSpecs.push(args[1])
+        await mkdir(prof.profileDir, { recursive: true })
+        await writeFile(join(prof.profileDir, 'package.json'), '{"name":"web","dependencies":{"@xiaoxing/gateway":"0.1.0"}}\n')
+        return { ok: true, exitCode: 0 }
+      },
+      async startInstance() {
+        startedPid = process.pid
+        return { ok: true, pid: startedPid, logFile: join(stateDir, 'logs', 'instance-web-main.log'), commandHint: '--profile web' }
+      },
+      async inspectProcess(pid) {
+        return { pid, executablePath: 'dsh', commandLine: 'dsh --profile web' }
+      },
+    })
+    const manager = new GatewayManager({
+      stateDir,
+      platformAdapter: platform,
+      httpProbe: async () => ({ reachable: true, statusCode: 401, latencyMs: 5 }),
+    })
+
+    // Scenario 1: Linux auto-selects web -> choose dev channel (2), full 3-plugin suite (1), enable auto-update (y), port 3580, start now (Y), confirm (Y)
+    const answers1 = ['2', '1', 'y', '3580', 'Y', 'Y']
+    const output1 = []
+    const wiz1 = await runSetupWizard({
+      manager,
+      flags: { dshHome },
+      fetchDistTags: async () => ({ latest: '0.3.0-rc.4', next: '0.3.0-rc.5', alpha: '0.4.0-alpha.1' }),
+      ask: async () => answers1.shift() ?? '',
+      write: line => output1.push(line),
+    })
+    assert.equal(wiz1.exitCode, 0)
+    assert.equal(wiz1.data.ok, true)
+    assert.equal(installedWebVersion, 'next')
+    assert.equal(wiz1.data.channel, 'dev')
+    assert.equal(wiz1.data.instance.launchConfig.port, 3580)
+    assert.equal(installedSpecs.length, 3)
+    assert.equal((await manager.store.readSettings()).autoUpgradePlugins, true)
+    assert.equal(startedPid, process.pid)
+    assert.ok(output1.some(l => l.includes('0.3.0-rc.5')))
+
+    // Scenario 2: Custom plugin selection (3 -> gateway Y, persona n, api Y) + dry-run preview (d) then decline real install (n)
+    const stateDir2 = join(dir, 'state2')
+    const manager2 = new GatewayManager({ stateDir: stateDir2, platformAdapter: platform })
+    const answers2 = ['1', '3', 'Y', 'n', 'Y', 'n', '', 'n', 'd', 'n']
+    const wiz2 = await runSetupWizard({
+      manager: manager2,
+      flags: { dshHome: join(dir, 'dsh-home-2') },
+      fetchDistTags: async () => ({ latest: '0.3.0-rc.4', next: '0.3.0-rc.5', alpha: '0.4.0-alpha.1' }),
+      ask: async () => answers2.shift() ?? '',
+      write: () => {},
+    })
+    assert.equal(wiz2.exitCode, 0)
+    assert.equal(wiz2.cancelled, true)
+    assert.equal(wiz2.data.dryRun, true)
+    assert.deepEqual(wiz2.data.plannedPlugins.map(p => p.packageName), ['@xiaoxing/gateway', '@xiaoxing/api-provider-manager'])
+    assert.equal(wiz2.data.autoUpgradePlugins, false)
+    assert.equal(await manager2.store.isInitialized(), false, 'dry-run preview must leave state store untouched')
+
+    // Scenario 3: CLI `plugin update-all --if-enabled --json` works end-to-end
+    const updRes = await runCliCommand(['plugin', 'update-all', '--if-enabled', '--json'], { manager })
+    assert.equal(updRes.exitCode, 0)
+    assert.equal(updRes.data.ok, true)
+    assert.equal(updRes.data.skipped, false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

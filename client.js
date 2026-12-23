@@ -279,7 +279,8 @@ window.__ModuleLoader__.load({
       'settings.backupRetention': 'Backup retention count',
       'settings.logRetention': 'Audit log line limit',
       'settings.redactPaths': 'Redact local paths in exported reports',
-      'settings.autoUpgradeNote': 'DSH host and suite plugins stay manual-upgrade by default; silent auto-upgrade is disabled.',
+      'settings.autoUpgradePlugins': 'Auto-update Xiaoxing plugins before instance start',
+      'settings.autoUpgradeNote': 'DSH host upgrades remain manual & CLI-only. Plugin auto-update (off by default) checks installed @xiaoxing/* plugins once before launching via the Xiaoxing script, with snapshot protection and zero background daemon.',
       'settings.commandsTitle': 'Command preferences',
       'settings.allowPartialAliases': 'Allow primary activation when only an alias conflicts',
       'settings.showImDisclaimer': 'Show third-party IM interception notice',
@@ -517,7 +518,8 @@ window.__ModuleLoader__.load({
       'settings.backupRetention': '快照保留数量',
       'settings.logRetention': '审计日志保留条数',
       'settings.redactPaths': '导出报告时脱敏本机路径',
-      'settings.autoUpgradeNote': '默认不自动升级 DSH 宿主或小星插件，不提供后台常驻守护进程或周期探活。',
+      'settings.autoUpgradePlugins': '实例启动前自动检查并更新小星插件',
+      'settings.autoUpgradeNote': 'DSH 宿主升级仅支持在独立脚本手动执行；插件自动更新默认关闭，开启后仅在通过小星脚本启动实例前检查更新已安装的 @xiaoxing/* 插件（带配置快照保护），无后台常驻进程。',
       'settings.commandsTitle': '命令偏好',
       'settings.allowPartialAliases': '仅别名冲突时允许主命令先正常生效',
       'settings.showImDisclaimer': '在命令页显示第三方 IM 本地拦截提示',
@@ -828,6 +830,7 @@ window.__ModuleLoader__.load({
             autostartEnabled: Boolean(res.autostartPolicy?.enabled),
             autostartScope: res.autostartPolicy?.scope ?? (res.autostartCapabilities?.supportedScopes?.[0] || 'login'),
             crashRecovery: res.autostartPolicy?.crashRecovery ?? 'none',
+            autoUpgradePlugins: Boolean(res.managerSettings?.autoUpgradePlugins),
             backupRetentionCount: res.managerSettings?.backupRetentionCount ?? 10,
             logRetentionLines: res.managerSettings?.logRetentionLines ?? 500,
             redactPathsInReports: Boolean(res.managerSettings?.redactPathsInReports),
@@ -1601,6 +1604,18 @@ window.__ModuleLoader__.load({
               h('h3', { className: 'xxg-cardTitle' }, t('settings.backupLogTitle')),
               h('p', { className: 'xxg-hint' }, t('settings.autoUpgradeNote')),
               settingsData.standaloneManagerAvailable
+                ? h('label', { className: 'xxg-switch' },
+                  h('input', {
+                    type: 'checkbox',
+                    role: 'switch',
+                    'aria-checked': settingsDraft.autoUpgradePlugins,
+                    checked: settingsDraft.autoUpgradePlugins,
+                    onChange: e => setSettingsDraft({ ...settingsDraft, autoUpgradePlugins: e.target.checked }),
+                  }),
+                  h('span', null, t('settings.autoUpgradePlugins')),
+                )
+                : null,
+              settingsData.standaloneManagerAvailable
                 ? h('div', { className: 'xxg-grid' },
                   h('div', { className: 'xxg-field' },
                     h('label', { className: 'xxg-label' }, t('settings.backupRetention')),
@@ -1678,6 +1693,7 @@ window.__ModuleLoader__.load({
                     },
                     ...(settingsData.standaloneManagerAvailable ? {
                       managerSettings: {
+                        autoUpgradePlugins: settingsDraft.autoUpgradePlugins,
                         backupRetentionCount: settingsDraft.backupRetentionCount,
                         logRetentionLines: settingsDraft.logRetentionLines,
                         redactPathsInReports: settingsDraft.redactPathsInReports,

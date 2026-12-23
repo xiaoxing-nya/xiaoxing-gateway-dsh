@@ -2,11 +2,14 @@
 # XiaoxingBot Gateway V1 — Zero-Clone Remote Bootstrapper (Linux / macOS).
 #
 # Usage:
-#   # 1. Install standalone CLI only (~/.dsh/xiaoxing/cli):
+#   # 1. Interactive guided installation (default: install CLI + choose DSH stable/dev + plugin suite + auto-update):
 #   curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh
 #
-#   # 2. One-command from-scratch setup (install DSH Web + register + @xiaoxing/gateway + start):
-#   curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh -s -- setup --mode web --start
+#   # 2. Non-interactive one-command setup (DSH Web + full Xiaoxing suite + start):
+#   curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | sh -s -- setup --mode web --channel stable --plugins full --start
+#
+#   # 3. Install standalone CLI only (skip interactive setup wizard):
+#   curl -fsSL https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.sh | XIAOXING_CLI_ONLY=1 sh
 #
 # Environment overrides (mirrors / offline / custom install directory):
 #   XIAOXING_CLI_DIR       Target directory for standalone deploy scripts (default: ${DSH_HOME:-$HOME/.dsh}/xiaoxing/cli)
@@ -19,6 +22,8 @@
 #   XIAOXING_NODE_MIRROR   Base dist URL for official Node.js binaries (default: https://nodejs.org/dist)
 #   XIAOXING_NODE_ARCHIVE  Offline local .tar.gz Node.js archive path (skips network download)
 #   XIAOXING_NO_MODIFY_PATH Set to 1 to skip updating shell profile rc with ~/.local/bin
+#   XIAOXING_CLI_ONLY      Set to 1 to install standalone CLI only without launching the setup wizard
+#   XIAOXING_NONINTERACTIVE Set to 1 to skip interactive wizard prompts when no arguments are supplied
 
 set -eu
 
@@ -280,6 +285,7 @@ ensure_node_runtime() {
   install_portable_node
 }
 
+main() {
 command -v tar >/dev/null 2>&1 || fail "tar is required to unpack the standalone CLI archive."
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xiaoxing-install.XXXXXX")"
@@ -380,6 +386,16 @@ fi
 cleanup
 
 if [ "$#" -gt 0 ]; then
+  NEED_TTY=0
+  for arg in "$@"; do
+    if [ "$arg" = "--interactive" ] || [ "$arg" = "-i" ]; then
+      NEED_TTY=1
+      break
+    fi
+  done
+  if [ "$NEED_TTY" = "1" ] && [ ! -t 0 ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+    exec "$RUNNER" "$@" </dev/tty
+  fi
   exec "$RUNNER" "$@"
 fi
 
@@ -392,16 +408,33 @@ if [ "$LINK_CREATED" = "1" ]; then
   fi
 fi
 
+if [ "${XIAOXING_CLI_ONLY:-0}" != "1" ] && [ "${XIAOXING_NONINTERACTIVE:-0}" != "1" ] && [ "${CI:-}" != "true" ] && [ "${CI:-}" != "1" ]; then
+  if [ -t 0 ] && [ -t 1 ]; then
+    log "Starting interactive installation wizard..."
+    exec "$RUNNER" setup --interactive
+  elif [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+    log "Starting interactive installation wizard (via /dev/tty)..."
+    exec "$RUNNER" setup --interactive </dev/tty
+  fi
+fi
+
+if [ "${XIAOXING_CLI_ONLY:-0}" != "1" ]; then
+  log "No interactive terminal detected (or non-interactive mode active); standalone CLI is installed."
+fi
+
 cat >&2 <<EOF
 
 XiaoxingBot Gateway standalone CLI is ready!
 Run one of the following commands to continue:
 
-  # Preview a full from-scratch Web setup (no files/processes modified):
-  $DISPLAY_CMD setup --mode web --dry-run
+  # Launch the interactive installation wizard (choose DSH stable/dev, plugin suite & auto-update):
+  $DISPLAY_CMD setup --interactive
 
-  # Install DSH Web + register loopback instance + install @xiaoxing/gateway + start:
-  $DISPLAY_CMD setup --mode web --start
+  # Non-interactive setup (DSH Web stable + full Xiaoxing suite + start):
+  $DISPLAY_CMD setup --mode web --channel stable --plugins full --start
+
+  # Preview setup without modifying files or processes:
+  $DISPLAY_CMD setup --mode web --channel stable --plugins full --dry-run
 
   # Discover existing DSH installations (read-only):
   $DISPLAY_CMD discover
@@ -409,3 +442,6 @@ Run one of the following commands to continue:
   # Show all CLI commands:
   $DISPLAY_CMD --help
 EOF
+}
+
+main "$@"

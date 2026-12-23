@@ -31,10 +31,15 @@ export const VERIFIED_DESKTOP_FEEDS = Object.freeze({
   'win32-x64': {
     verified: true,
     channel: 'stable',
+    channels: Object.freeze({
+      stable: 'stable.yml',
+      dev: 'nightly.yml',
+      nightly: 'nightly.yml',
+    }),
     feedManifest: 'stable.yml',
     feedUrl: 'https://download.deepseek.com/dsh-desk/feeds/win-x64/',
     publisher: 'Hangzhou DeepSeek Artificial Intelligence Co., Ltd.',
-    note: 'Verified from local Windows x64 DSH Desktop app-update.yml and live stable.yml feed.',
+    note: 'Verified from local Windows x64 DSH Desktop app-update.yml and live stable.yml / nightly.yml feeds.',
   },
   'darwin-arm64': {
     verified: false,
@@ -1140,12 +1145,15 @@ export function createPlatformAdapter(overrides = {}) {
     async installDshDesktop({
       downloadDir,
       version = null,
+      channel = 'stable',
       artifactInfo = null,
       dryRun = false,
       launchInstaller = true,
       fetchImpl = globalThis.fetch,
     } = {}) {
       const caps = describePlatformCapabilities({ platform, arch })
+      const normalizedChannel = channel === 'dev' || channel === 'nightly' ? 'dev' : 'stable'
+      const feedChannel = normalizedChannel === 'dev' ? 'nightly' : (caps.desktopFeed?.channel || 'stable')
       let installerPath = null
       let resolvedVersion = version
       let downloadUrl = null
@@ -1164,14 +1172,14 @@ export function createPlatformAdapter(overrides = {}) {
           }
         }
         const release = await fetchDesktopFeedRelease(caps.desktopFeed.feedUrl, {
-          channel: caps.desktopFeed.channel || 'stable',
+          channel: feedChannel,
           fetchImpl,
         })
         if (version && version !== 'latest' && release.version !== version) {
           return {
             ok: false,
             code: 'DESKTOP_VERSION_MISMATCH',
-            message: `Official ${platform}-${arch} ${caps.desktopFeed.channel} feed currently offers ${release.version}, not ${version}. Supply --manifest and --offline-dir to install a pinned Desktop version.`,
+            message: `Official ${platform}-${arch} ${feedChannel} feed currently offers ${release.version}, not ${version}. Supply --manifest and --offline-dir to install a pinned Desktop version.`,
             feedRelease: release,
           }
         }
@@ -1185,6 +1193,8 @@ export function createPlatformAdapter(overrides = {}) {
         return {
           ok: true,
           dryRun: true,
+          channel: normalizedChannel,
+          feedChannel,
           version: resolvedVersion,
           installerPath,
           downloadUrl,
@@ -1266,6 +1276,8 @@ export function createPlatformAdapter(overrides = {}) {
 
       return {
         ok: true,
+        channel: normalizedChannel,
+        feedChannel,
         version: resolvedVersion,
         installerPath,
         downloadUrl,

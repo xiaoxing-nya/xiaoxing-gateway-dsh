@@ -14,7 +14,14 @@ import { isProtectedUserDataPath, snapshotScopedFiles } from '../deploy/core/fs-
 import { GatewayManager } from '../deploy/core/manager.mjs'
 import { createPlatformAdapter, parseWindowsCimProcessJson, renderAutostartDefinition, resolveWindowsDirectLaunch } from '../deploy/core/platform.mjs'
 import { evaluateInstanceStatus, verifyProcessOwnership } from '../deploy/core/process-probe.mjs'
-import { checkDshCompatibility, checkNodeCompatibility, parseDesktopFeedYaml, verifyArtifactChecksum } from '../deploy/core/release.mjs'
+import {
+  checkDshCompatibility,
+  checkNodeCompatibility,
+  parseDesktopFeedYaml,
+  resolveDshChannelTarget,
+  resolvePluginSelection,
+  verifyArtifactChecksum,
+} from '../deploy/core/release.mjs'
 import { executeOneShotTask } from '../deploy/core/runner.mjs'
 import { detectInterruptedTransactions, recoverInterruptedTransaction, runTransaction } from '../deploy/core/transactions.mjs'
 
@@ -75,6 +82,7 @@ function createFakePlatform(opts = {}) {
     async runDshPluginCli(_installation, _profile, args, { dryRun }) {
       return { ok: true, dryRun, exitCode: 0, args }
     },
+    ...(opts.overrides ?? {}),
     _runningPids: runningPids,
   })
 }
@@ -667,6 +675,127 @@ test('Windows CIM parser, direct .cmd launch resolution, lastHealthyAt persisten
     assert.ok(Array.isArray(diagBadNode.checks) && diagBadNode.checks.length >= 6)
     assert.equal(diagBadNode.checks.find(c => c.id === 'CHECK_NODE_RUNTIME').status, 'warn')
     assert.equal(diagBadNode.checks.find(c => c.id === 'CHECK_SNAPSHOTS').status, 'pass')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DSH stable/dev channel resolution, 3-plugin suite selection, and non-blocking pre-start plugin auto-update', async () => {
+  // 1. Channel mapping: stable -> latest/stable.yml, dev -> next/nightly.yml
+  const webStable = resolveDshChannelTarget({ channel: 'stable', mode: 'web' })
+  assert.equal(webStable.channel, 'stable')
+  assert.equal(webStable.requestedVersion, 'latest')
+  assert.equal(webStable.desktopFeedChannel, 'stable')
+
+  const webDev = resolveDshChannelTarget({ channel: 'dev', mode: 'web' })
+  assert.equal(webDev.channel, 'dev')
+  assert.equal(webDev.requestedVersion, 'next')
+  assert.equal(webDev.desktopFeedChannel, 'nightly')
+
+  const explicitVer = resolveDshChannelTarget({ version: '0.3.0-rc.5', mode: 'web' })
+  assert.equal(explicitVer.requestedVersion, '0.3.0-rc.5')
+  assert.equal(explicitVer.explicitVersion, true)
+
+  // 2. Xiaoxing 3-plugin suite presets & strict @xiaoxing/* boundary
+  assert.deepEqual(resolvePluginSelection('full'), ['@xiaoxing/gateway', '@xiaoxing/persona-manager', '@xiaoxing/api-provider-manager'])
+  assert.deepEqual(resolvePluginSelection('core'), ['@xiaoxing/gateway'])
+  assert.deepEqual(resolvePluginSelection('none'), [])
+  assert.deepEqual(resolvePluginSelection('api-provider-manager,gateway'), ['@xiaoxing/gateway', '@xiaoxing/api-provider-manager'])
+  assert.throws(() => resolvePluginSelection('dsh-qqbot'), err => err.code === 'NON_XIAOXING_PLUGIN_FORBIDDEN')
+
+  // 3. Full bootstrapSetup with dev channel + full 3-plugin suite + pre-start autoUpdatePlugins
+  const dir = await mkdtemp(join(tmpdir(), 'xxgw-suite-autoupdate-'))
+  try {
+    const dshHome = join(dir, 'dsh-home')
+    const stateDir = join(dir, 'state')
+    const dshWebCalls = []
+    const pluginCliCalls = []
+    let failPluginCli = false
+
+    const fakePlatform = createFakePlatform({
+      platform: 'linux',
+      arch: 'x64',
+      overrides: {
+        async installDshWeb(opts) {
+          dshWebCalls.push(opts)
+          const exe = join(opts.installDir, 'node_modules', '.bin', 'dsh')
+          return { ok: true, installDir: opts.installDir, executablePath: exe, cliPath: exe, version: opts.version === 'next' ? '0.3.0-rc.5' : '0.3.0-rc.4' }
+        },
+        async runDshPluginCli(_instl, prof, args) {
+          pluginCliCalls.push({ profile: prof.name, args })
+          if (failPluginCli) {
+            return { ok: false, exitCode: 1, message: 'simulated offline network error' }
+          }
+          await mkdir(prof.profileDir, { recursive: true })
+          // Include a third-party plugin alongside @xiaoxing/* to verify update-all NEVER touches it
+          await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({
+            name: prof.name,
+            dependencies: {
+              '@xiaoxing/gateway': 'github:xiaoxing-nya/xiaoxing-gateway-dsh',
+              '@xiaoxing/persona-manager': 'github:xiaoxing-nya/persona-manager',
+              '@xiaoxing/api-provider-manager': 'github:xiaoxing-nya/api-provider-manager',
+              '@thirdparty/other-plugin': '1.0.0',
+            },
+          }, null, 2) + '\n')
+          return { ok: true, exitCode: 0 }
+        },
+      },
+    })
+
+    const mgr = new GatewayManager({
+      stateDir,
+      platformAdapter: fakePlatform,
+      httpProbe: async () => ({ reachable: true, statusCode: 401, latencyMs: 5 }),
+    })
+
+    const setupRes = await mgr.bootstrapSetup({
+      mode: 'web',
+      channel: 'dev',
+      plugins: 'full',
+      autoUpdatePlugins: true,
+      dshHome,
+      start: false,
+    })
+    assert.equal(setupRes.ok, true)
+    assert.equal(setupRes.channel, 'dev')
+    assert.equal(dshWebCalls[0].version, 'next')
+    assert.equal(setupRes.installation.channel, 'dev')
+    assert.equal(setupRes.installation.version, '0.3.0-rc.5')
+    assert.equal(pluginCliCalls.length, 3, 'all 3 Xiaoxing plugins must be installed')
+    assert.deepEqual(setupRes.plugins.map(p => p.packageName), ['@xiaoxing/gateway', '@xiaoxing/persona-manager', '@xiaoxing/api-provider-manager'])
+    assert.equal((await mgr.store.readSettings()).autoUpgradePlugins, true)
+
+    // 4. startInstance triggers pre-start auto-update of ONLY @xiaoxing/* plugins before spawning DSH
+    pluginCliCalls.length = 0
+    const startedOk = await mgr.startInstance('web-main', { dryRun: false })
+    assert.equal(startedOk.ok, true)
+    assert.equal(startedOk.preStartPluginUpdate.ok, true)
+    assert.equal(startedOk.preStartPluginUpdate.updated.length, 3)
+    assert.equal(pluginCliCalls.length, 3)
+    assert.ok(!pluginCliCalls.some(c => JSON.stringify(c.args).includes('@thirdparty/other-plugin')), 'non-@xiaoxing/* plugins must never be updated')
+
+    // 5. Offline failure during pre-start auto-update must NOT block DSH startup
+    await mgr.stopInstance('web-main', { dryRun: false })
+    pluginCliCalls.length = 0
+    failPluginCli = true
+    const startedOffline = await mgr.startInstance('web-main', { dryRun: false })
+    assert.equal(startedOffline.ok, true, 'transient plugin update failure must not block instance start')
+    assert.equal(startedOffline.preStartPluginUpdate.ok, false)
+    assert.equal(startedOffline.preStartPluginUpdate.failed.length, 3)
+
+    // 6. Disabling autoUpgradePlugins skips pre-start plugin CLI calls entirely
+    await mgr.stopInstance('web-main', { dryRun: false })
+    await mgr.store.saveSettings({ autoUpgradePlugins: false })
+    pluginCliCalls.length = 0
+    failPluginCli = false
+    const startedNoAuto = await mgr.startInstance('web-main', { dryRun: false })
+    assert.equal(startedNoAuto.ok, true)
+    assert.equal(startedNoAuto.preStartPluginUpdate, undefined)
+    assert.equal(pluginCliCalls.length, 0)
+
+    const skippedRes = await mgr.updateInstalledXiaoxingPlugins('web-main', { ifEnabledOnly: true })
+    assert.equal(skippedRes.ok, true)
+    assert.equal(skippedRes.skipped, true)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
