@@ -241,6 +241,9 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
   if (platform === 'linux') {
     const isBoot = scope === 'boot'
     const execStart = [exe, ...launchArgs].map(quotePosixArg).join(' ')
+    const managedNodeBin = join(profile.dshHome, 'xiaoxing', 'runtime', 'node', 'bin')
+    const pathEntries = [dirname(exe), managedNodeBin, '/usr/local/bin', '/usr/bin', '/bin']
+      .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
     const unitText = [
       '[Unit]',
       `Description=Xiaoxing Managed DSH Instance (${instance.displayName})`,
@@ -249,6 +252,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
       '[Service]',
       'Type=simple',
       `Environment="DSH_HOME=${profile.dshHome}"`,
+      `Environment="PATH=${pathEntries.join(':')}"`,
       `ExecStart=${execStart}`,
       `Restart=${crashRecovery ? 'on-failure' : 'no'}`,
       ...(crashRecovery ? ['RestartSec=5'] : []),
@@ -276,6 +280,9 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     const isBoot = scope === 'boot'
     const label = `my.luoli.xiaoxing.dsh.${instance.id.replace(/[^a-zA-Z0-9_-]/gu, '-')}`
     const plistArgs = [exe, ...launchArgs].map(a => `    <string>${escapeXml(a)}</string>`).join('\n')
+    const managedNodeBin = join(profile.dshHome, 'xiaoxing', 'runtime', 'node', 'bin')
+    const pathEntries = [dirname(exe), managedNodeBin, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']
+      .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
     const keepAliveBlock = crashRecovery
       ? '  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n'
       : ''
@@ -294,6 +301,8 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
       '  <dict>',
       '    <key>DSH_HOME</key>',
       `    <string>${escapeXml(profile.dshHome)}</string>`,
+      '    <key>PATH</key>',
+      `    <string>${escapeXml(pathEntries.join(':'))}</string>`,
       '  </dict>',
       '  <key>RunAtLoad</key>',
       '  <true/>',
@@ -367,6 +376,22 @@ export function buildInstanceLaunchArgs(instance, profile) {
     args.push(...instance.launchConfig.extraArgs.map(String))
   }
   return args
+}
+
+function buildRuntimePath(platform, extraDirs = [], dshHome = null) {
+  const sep = platform === 'win32' ? ';' : ':'
+  const dirs = []
+  for (const dir of extraDirs) {
+    if (typeof dir === 'string' && dir.trim()) dirs.push(dir.trim())
+  }
+  const resolvedHome = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
+  const managedBin = platform === 'win32'
+    ? join(resolvedHome, 'xiaoxing', 'runtime', 'node')
+    : join(resolvedHome, 'xiaoxing', 'runtime', 'node', 'bin')
+  if (existsSync(managedBin)) dirs.push(managedBin)
+  if (process.execPath) dirs.push(dirname(process.execPath))
+  if (process.env.PATH) dirs.push(process.env.PATH)
+  return [...new Set(dirs.filter(Boolean))].join(sep)
 }
 
 /**
@@ -735,9 +760,7 @@ export function createPlatformAdapter(overrides = {}) {
         outFd = openSync(logFile, 'a')
       }
       try {
-        const pathSep = platform === 'win32' ? ';' : ':'
-        const binDir = dirname(exe)
-        const envPath = process.env.PATH ? `${binDir}${pathSep}${process.env.PATH}` : binDir
+        const envPath = buildRuntimePath(platform, [dirname(exe)], profile.dshHome)
         const child = spawn(exe, args, {
           detached: true,
           stdio: ['ignore', outFd, outFd],
@@ -826,9 +849,7 @@ export function createPlatformAdapter(overrides = {}) {
       if (dryRun) {
         return { ok: true, dryRun: true, exitCode: 0, command: [cli, ...fullArgs], message: `[dry-run] ${cli} ${fullArgs.join(' ')}` }
       }
-      const pathSep = platform === 'win32' ? ';' : ':'
-      const binDir = dirname(cli)
-      const envPath = process.env.PATH ? `${binDir}${pathSep}${process.env.PATH}` : binDir
+      const envPath = buildRuntimePath(platform, [dirname(cli)], profile.dshHome)
       const res = spawnSync(cli, fullArgs, {
         stdio: ['inherit', 2, 2],
         env: { ...process.env, PATH: envPath, DSH_HOME: profile.dshHome },
@@ -893,7 +914,7 @@ export function createPlatformAdapter(overrides = {}) {
       const res = spawnSync(npmCmd, npmArgs, {
         stdio: ['inherit', 2, 2],
         shell: platform === 'win32',
-        env: process.env,
+        env: { ...process.env, PATH: buildRuntimePath(platform, [], null) },
       })
       if (res.error) {
         return {

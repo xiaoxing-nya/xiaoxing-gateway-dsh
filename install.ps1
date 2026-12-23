@@ -29,58 +29,185 @@ $Repo = if ($env:XIAOXING_REPO) { $env:XIAOXING_REPO } else { 'xiaoxing-nya/xiao
 $Ref = if ($env:XIAOXING_REF) { $env:XIAOXING_REF } else { 'main' }
 $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
 $CliDir = if ($env:XIAOXING_CLI_DIR) { $env:XIAOXING_CLI_DIR } else { Join-Path $DshHome 'xiaoxing\cli' }
+$RuntimeNodeDir = Join-Path $DshHome 'xiaoxing\runtime\node'
 $ArchiveUrl = if ($env:XIAOXING_ARCHIVE_URL) { $env:XIAOXING_ARCHIVE_URL } else { "https://github.com/$Repo/archive/$Ref.zip" }
+$AutoNode = if ($null -ne $env:XIAOXING_AUTO_NODE -and $env:XIAOXING_AUTO_NODE -ne '') { $env:XIAOXING_AUTO_NODE } else { '1' }
+$NodeMirror = if ($env:XIAOXING_NODE_MIRROR) { $env:XIAOXING_NODE_MIRROR.TrimEnd('/') } else { 'https://nodejs.org/dist' }
+$NodeVersion = if ($env:XIAOXING_NODE_VERSION) { $env:XIAOXING_NODE_VERSION } else { 'latest-v24.x' }
 
 function Write-Info([string]$Msg) {
   [Console]::Error.WriteLine("[xiaoxing-install] $Msg")
 }
 
-function Assert-NodeAvailable {
-  if ($env:XIAOXING_NODE -and (Test-Path -LiteralPath $env:XIAOXING_NODE)) { return }
-  $cmd = Get-Command 'node' -ErrorAction SilentlyContinue
-  if ($cmd -and $cmd.Source) {
-    try {
-      $ver = (& $cmd.Source -v).Trim()
-      if ($ver -notmatch '^v(2[4-9]|[3-9]\d)\.') {
-        Write-Info "WARNING: Found Node.js $ver, but DSH requires ^24.22.3 || >=26.13.1."
-      }
-    } catch {}
+function Get-FileFromSource([string]$Source, [string]$Dest) {
+  $LocalPath = $null
+  if ($Source -match '^file://') {
+    $LocalPath = ([Uri]$Source).LocalPath
+  } elseif ($Source -notmatch '^https?://') {
+    $LocalPath = $Source
+  }
+  if ($LocalPath) {
+    if (-not (Test-Path -LiteralPath $LocalPath)) {
+      throw "Local file not found: $LocalPath"
+    }
+    Copy-Item -LiteralPath $LocalPath -Destination $Dest -Force
     return
   }
-  if ($env:LOCALAPPDATA) {
-    $desktopExe = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\DeepSeek Harness.exe'
-    if (Test-Path -LiteralPath $desktopExe) { return }
+  if ($PSVersionTable.PSVersion.Major -lt 6) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   }
-  throw 'Node.js (>= 24.22.3) was not found. Install Node.js from https://nodejs.org or set $env:XIAOXING_NODE.'
+  Invoke-WebRequest -Uri $Source -OutFile $Dest -UseBasicParsing
 }
 
-Assert-NodeAvailable
+function Test-NodeCompatible([string]$NodeExe) {
+  try {
+    $ver = (& $NodeExe -v 2>$null)
+    if (-not $ver) { return $false }
+    $clean = $ver.Trim().TrimStart('v')
+    $parts = $clean.Split('.')
+    if ($parts.Length -lt 2) { return $false }
+    $major = [int]$parts[0]
+    $minor = [int]$parts[1]
+    if ($major -gt 24) { return $true }
+    if ($major -eq 24 -and $minor -ge 22) { return $true }
+    return $false
+  } catch {
+    return $false
+  }
+}
+
+function Install-PortableNode([string]$WorkDir) {
+  $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+  $target = "win-$arch"
+  $nodeWork = Join-Path $WorkDir 'node'
+  $nodeExtract = Join-Path $nodeWork 'extracted'
+  $nodeZip = Join-Path $nodeWork 'node.zip'
+  New-Item -ItemType Directory -Force -Path $nodeExtract | Out-Null
+
+  if ($env:XIAOXING_NODE_ARCHIVE) {
+    Write-Info "Installing portable Node.js from offline archive $($env:XIAOXING_NODE_ARCHIVE) ..."
+    Get-FileFromSource $env:XIAOXING_NODE_ARCHIVE $nodeZip
+  } else {
+    $channel = $NodeVersion
+    if ($channel -notmatch '^(latest-|v)') { $channel = "v$channel" }
+    $shaUrl = "$NodeMirror/$channel/SHASUMS256.txt"
+    $shaFile = Join-Path $nodeWork 'SHASUMS256.txt'
+    Write-Info "Node.js >= 24 not found; resolving official portable Node.js ($target) from $shaUrl ..."
+    Get-FileFromSource $shaUrl $shaFile
+
+    $matchLine = Get-Content -LiteralPath $shaFile | Where-Object { $_ -match "  node-v[0-9]+\.[0-9]+\.[0-9]+-$target\.zip$" } | Select-Object -First 1
+    if (-not $matchLine) {
+      throw "Could not find a $target.zip entry in $shaUrl"
+    }
+    $tokens = ($matchLine.Trim() -split '\s+')
+    $expectedSha = $tokens[0].ToLowerInvariant()
+    $fileName = $tokens[1]
+    $dlUrl = "$NodeMirror/$channel/$fileName"
+
+    Write-Info "Downloading $fileName (isolated under $RuntimeNodeDir; no admin required) ..."
+    Get-FileFromSource $dlUrl $nodeZip
+
+    $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $nodeZip).Hash.ToLowerInvariant()
+    if ($actualSha -ne $expectedSha) {
+      throw "SHA-256 mismatch for $fileName (expected $expectedSha, got $actualSha)"
+    }
+    Write-Info "Verified SHA-256 checksum for $fileName."
+  }
+
+  Expand-Archive -LiteralPath $nodeZip -DestinationPath $nodeExtract -Force
+  $sourceNode = $null
+  if (Test-Path -LiteralPath (Join-Path $nodeExtract 'node.exe')) {
+    $sourceNode = $nodeExtract
+  } else {
+    foreach ($sub in (Get-ChildItem -LiteralPath $nodeExtract -Directory)) {
+      if (Test-Path -LiteralPath (Join-Path $sub.FullName 'node.exe')) {
+        $sourceNode = $sub.FullName
+        break
+      }
+    }
+  }
+  if (-not $sourceNode) {
+    throw 'Extracted Node.js archive did not contain node.exe.'
+  }
+
+  $parentDir = Split-Path -Parent $RuntimeNodeDir
+  New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+  $staging = "$RuntimeNodeDir.new.$PID"
+  $backup = "$RuntimeNodeDir.old.$PID"
+  if (Test-Path -LiteralPath $staging) { Remove-Item -Recurse -Force -LiteralPath $staging }
+  if (Test-Path -LiteralPath $backup) { Remove-Item -Recurse -Force -LiteralPath $backup }
+  Move-Item -LiteralPath $sourceNode -Destination $staging
+
+  $newVer = (& (Join-Path $staging 'node.exe') -v).Trim()
+  if (-not $newVer) {
+    throw "Downloaded portable Node.js failed to execute ($staging\node.exe)."
+  }
+
+  if (Test-Path -LiteralPath $RuntimeNodeDir) {
+    Move-Item -LiteralPath $RuntimeNodeDir -Destination $backup
+  }
+  try {
+    Move-Item -LiteralPath $staging -Destination $RuntimeNodeDir
+  } catch {
+    if (Test-Path -LiteralPath $backup) {
+      Move-Item -LiteralPath $backup -Destination $RuntimeNodeDir -ErrorAction SilentlyContinue
+    }
+    throw
+  }
+  if (Test-Path -LiteralPath $backup) {
+    Remove-Item -Recurse -Force -LiteralPath $backup -ErrorAction SilentlyContinue
+  }
+
+  $env:XIAOXING_NODE = Join-Path $RuntimeNodeDir 'node.exe'
+  $env:PATH = "$RuntimeNodeDir;$env:PATH"
+  Write-Info "Portable Node.js $newVer installed to $RuntimeNodeDir"
+}
+
+function Ensure-NodeAvailable([string]$WorkDir) {
+  if ($env:XIAOXING_NODE -and (Test-Path -LiteralPath $env:XIAOXING_NODE)) {
+    $nodeDir = Split-Path -Parent $env:XIAOXING_NODE
+    $env:PATH = "$nodeDir;$env:PATH"
+    return
+  }
+  $managedNode = Join-Path $RuntimeNodeDir 'node.exe'
+  if ((Test-Path -LiteralPath $managedNode) -and (Test-NodeCompatible $managedNode)) {
+    $env:XIAOXING_NODE = $managedNode
+    $env:PATH = "$RuntimeNodeDir;$env:PATH"
+    return
+  }
+  $cmd = Get-Command 'node' -ErrorAction SilentlyContinue
+  $npmCmd = Get-Command 'npm' -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) {
+    if ((Test-NodeCompatible $cmd.Source) -and $npmCmd) { return }
+    $ver = try { (& $cmd.Source -v).Trim() } catch { 'unknown' }
+    if ($AutoNode -eq '0') {
+      Write-Info "WARNING: System Node.js ($ver) or npm does not meet DSH requirement (^24.22.3 || >=26.13.1; XIAOXING_AUTO_NODE=0)."
+      return
+    }
+    Write-Info "System Node.js ($ver) or npm is missing/older than DSH requirement (^24.22.3 || >=26.13.1); installing isolated portable Node.js 24..."
+    Install-PortableNode $WorkDir
+    return
+  }
+  if ($AutoNode -eq '0') {
+    if ($env:LOCALAPPDATA) {
+      $desktopExe = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\DeepSeek Harness.exe'
+      if (Test-Path -LiteralPath $desktopExe) { return }
+    }
+    throw 'Node.js (>= 24.22.3) was not found and XIAOXING_AUTO_NODE=0. Install Node.js from https://nodejs.org or set $env:XIAOXING_NODE.'
+  }
+  Install-PortableNode $WorkDir
+}
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xiaoxing-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
+  Ensure-NodeAvailable $TempDir
   $ArchiveFile = Join-Path $TempDir 'gateway.zip'
   $ExtractDir = Join-Path $TempDir 'extracted'
 
   Write-Info "Fetching standalone CLI from $ArchiveUrl ..."
-  $LocalPath = $null
-  if ($ArchiveUrl -match '^file://') {
-    $LocalPath = ([Uri]$ArchiveUrl).LocalPath
-  } elseif ($ArchiveUrl -notmatch '^https?://') {
-    $LocalPath = $ArchiveUrl
-  }
-  if ($LocalPath) {
-    if (-not (Test-Path -LiteralPath $LocalPath)) {
-      throw "Local archive not found: $LocalPath"
-    }
-    Copy-Item -LiteralPath $LocalPath -Destination $ArchiveFile -Force
-  } else {
-    if ($PSVersionTable.PSVersion.Major -lt 6) {
-      [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    }
-    Invoke-WebRequest -Uri $ArchiveUrl -OutFile $ArchiveFile -UseBasicParsing
-  }
+  Get-FileFromSource $ArchiveUrl $ArchiveFile
 
   Expand-Archive -LiteralPath $ArchiveFile -DestinationPath $ExtractDir -Force
 

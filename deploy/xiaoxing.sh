@@ -5,8 +5,19 @@
 
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_PATH="$0"
+while [ -L "$SCRIPT_PATH" ]; do
+  LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
+  LINK_TARGET=$(readlink "$SCRIPT_PATH")
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH="$LINK_TARGET" ;;
+    *) SCRIPT_PATH="$LINK_DIR/$LINK_TARGET" ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
 CLI_ENTRY="$SCRIPT_DIR/core/cli.mjs"
+DSH_HOME_RESOLVED="${DSH_HOME:-$HOME/.dsh}"
+MANAGED_NODE_BIN="$DSH_HOME_RESOLVED/xiaoxing/runtime/node/bin"
 
 if [ ! -f "$CLI_ENTRY" ]; then
   printf '[xiaoxing] Missing shared core entry: %s\n' "$CLI_ENTRY" >&2
@@ -14,7 +25,15 @@ if [ ! -f "$CLI_ENTRY" ]; then
 fi
 
 if [ -n "${XIAOXING_NODE:-}" ] && [ -x "$XIAOXING_NODE" ]; then
+  PATH="$(dirname "$XIAOXING_NODE"):${PATH:-}"
+  export PATH
   exec "$XIAOXING_NODE" "$CLI_ENTRY" "$@"
+fi
+
+if [ -x "$MANAGED_NODE_BIN/node" ]; then
+  PATH="$MANAGED_NODE_BIN:${PATH:-}"
+  export PATH
+  exec "$MANAGED_NODE_BIN/node" "$CLI_ENTRY" "$@"
 fi
 
 if command -v node >/dev/null 2>&1; then

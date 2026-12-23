@@ -14,6 +14,10 @@
 #   XIAOXING_REF           Branch or tag ref (default: main)
 #   XIAOXING_ARCHIVE_URL   Direct .tar.gz URL or local file path (overrides GitHub download)
 #   XIAOXING_NODE          Explicit Node.js binary path
+#   XIAOXING_AUTO_NODE     Set to 0 to disable automatic portable Node.js v24 installation (default: 1)
+#   XIAOXING_NODE_VERSION  Node.js release folder/version (default: latest-v24.x, e.g. v24.24.0)
+#   XIAOXING_NODE_MIRROR   Base dist URL for official Node.js binaries (default: https://nodejs.org/dist)
+#   XIAOXING_NODE_ARCHIVE  Offline local .tar.gz Node.js archive path (skips network download)
 
 set -eu
 
@@ -21,14 +25,23 @@ REPO="${XIAOXING_REPO:-xiaoxing-nya/xiaoxing-gateway-dsh}"
 REF="${XIAOXING_REF:-main}"
 DSH_HOME_RESOLVED="${DSH_HOME:-$HOME/.dsh}"
 CLI_DIR="${XIAOXING_CLI_DIR:-$DSH_HOME_RESOLVED/xiaoxing/cli}"
+RUNTIME_NODE_DIR="$DSH_HOME_RESOLVED/xiaoxing/runtime/node"
 ARCHIVE_URL="${XIAOXING_ARCHIVE_URL:-https://github.com/$REPO/archive/$REF.tar.gz}"
+AUTO_NODE="${XIAOXING_AUTO_NODE:-1}"
+NODE_MIRROR="${XIAOXING_NODE_MIRROR:-https://nodejs.org/dist}"
+NODE_VERSION="${XIAOXING_NODE_VERSION:-latest-v24.x}"
 
 TMP_DIR=""
+NODE_EXTRACT_PARENT=""
 cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
   TMP_DIR=""
+  if [ -n "$NODE_EXTRACT_PARENT" ] && [ -d "$NODE_EXTRACT_PARENT" ]; then
+    rm -rf "$NODE_EXTRACT_PARENT"
+  fi
+  NODE_EXTRACT_PARENT=""
 }
 trap cleanup EXIT INT TERM
 
@@ -41,64 +54,228 @@ fail() {
   exit 1
 }
 
-check_node_runtime() {
-  if [ -n "${XIAOXING_NODE:-}" ] && [ -x "$XIAOXING_NODE" ]; then
-    return 0
-  fi
-  if command -v node >/dev/null 2>&1; then
-    NODE_VER="$(node -v 2>/dev/null || true)"
-    case "$NODE_VER" in
-      v24.*|v25.*|v26.*|v27.*|v28.*|v29.*|v3*)
-        return 0
-        ;;
-      *)
-        log "WARNING: Found Node.js $NODE_VER, but DSH requires ^24.22.3 || >=26.13.1."
-        log "Please upgrade Node.js (https://nodejs.org or nvm) before running DSH."
-        return 0
-        ;;
-    esac
-  fi
-  if [ -x "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" ]; then
-    return 0
-  fi
-  fail "Node.js (>= 24.22.3) was not found. Install Node.js first (https://nodejs.org) or set XIAOXING_NODE=/path/to/node."
-}
-
-download_archive() {
-  DEST="$1"
-  case "$ARCHIVE_URL" in
+fetch_url() {
+  URL="$1"
+  DEST="$2"
+  case "$URL" in
     file://*)
-      SRC_PATH="${ARCHIVE_URL#file://}"
-      [ -f "$SRC_PATH" ] || fail "Local archive not found: $SRC_PATH"
+      SRC_PATH="${URL#file://}"
+      [ -f "$SRC_PATH" ] || fail "Local file not found: $SRC_PATH"
       cp "$SRC_PATH" "$DEST"
       return 0
       ;;
   esac
-  if [ -f "$ARCHIVE_URL" ]; then
-    cp "$ARCHIVE_URL" "$DEST"
+  if [ -f "$URL" ]; then
+    cp "$URL" "$DEST"
     return 0
   fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$ARCHIVE_URL" -o "$DEST" || fail "Failed to download $ARCHIVE_URL"
+    curl -fsSL "$URL" -o "$DEST" || fail "Failed to download $URL"
     return 0
   fi
   if command -v wget >/dev/null 2>&1; then
-    wget -qO "$DEST" "$ARCHIVE_URL" || fail "Failed to download $ARCHIVE_URL"
+    wget -qO "$DEST" "$URL" || fail "Failed to download $URL"
     return 0
   fi
-  fail "Neither curl nor wget is available to download $ARCHIVE_URL"
+  fail "Neither curl nor wget is available to download $URL"
 }
 
-check_node_runtime
+compute_sha256() {
+  FILE="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$FILE" | awk '{print $1}'
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$FILE" | awk '{print $1}'
+    return 0
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$FILE" | awk '{print $NF}'
+    return 0
+  fi
+  fail "No SHA-256 checksum tool (sha256sum, shasum, or openssl) was found to verify downloads."
+}
+
+node_version_compatible() {
+  BIN="$1"
+  VER="$("$BIN" -v 2>/dev/null || true)"
+  VER="${VER#v}"
+  case "$VER" in
+    *[!0-9.]*|'') return 1 ;;
+  esac
+  MAJOR=$(printf '%s' "$VER" | cut -d. -f1)
+  MINOR=$(printf '%s' "$VER" | cut -d. -f2)
+  [ -n "$MAJOR" ] && [ -n "$MINOR" ] || return 1
+  if [ "$MAJOR" -gt 24 ]; then
+    return 0
+  fi
+  if [ "$MAJOR" -eq 24 ] && [ "$MINOR" -ge 22 ]; then
+    return 0
+  fi
+  return 1
+}
+
+detect_node_platform_target() {
+  OS_RAW="$(uname -s)"
+  ARCH_RAW="$(uname -m)"
+  case "$OS_RAW" in
+    Linux)
+      if command -v ldd >/dev/null 2>&1; then
+        if ldd --version 2>&1 | grep -qi musl; then
+          fail "Alpine/musl Linux detected: official portable Node.js tarballs require glibc. Please install Node.js >= 24 via your package manager (e.g. apk add nodejs npm) and re-run."
+        fi
+      fi
+      OS_TAG="linux"
+      ;;
+    Darwin)
+      OS_TAG="darwin"
+      ;;
+    *)
+      fail "Automatic Node.js download is not supported on OS \"$OS_RAW\". Please install Node.js >= 24.22.3 manually or set XIAOXING_NODE."
+      ;;
+  esac
+  case "$ARCH_RAW" in
+    x86_64|amd64) ARCH_TAG="x64" ;;
+    aarch64|arm64) ARCH_TAG="arm64" ;;
+    *)
+      fail "Automatic Node.js download is not supported on architecture \"$ARCH_RAW\". Please install Node.js >= 24.22.3 manually or set XIAOXING_NODE."
+      ;;
+  esac
+  printf '%s-%s' "$OS_TAG" "$ARCH_TAG"
+}
+
+install_portable_node() {
+  TARGET="$(detect_node_platform_target)"
+  NODE_TMP="$TMP_DIR/node"
+  NODE_ARCHIVE_FILE="$NODE_TMP/node.tar.gz"
+  mkdir -p "$NODE_TMP" "$(dirname "$RUNTIME_NODE_DIR")"
+  # Extract on the same filesystem as RUNTIME_NODE_DIR so mv is atomic and preserves bin/npm symlinks.
+  NODE_EXTRACT_PARENT="$(dirname "$RUNTIME_NODE_DIR")/.node-extract.$$"
+  rm -rf "$NODE_EXTRACT_PARENT"
+  mkdir -p "$NODE_EXTRACT_PARENT"
+  NODE_EXTRACT="$NODE_EXTRACT_PARENT"
+
+  if [ -n "${XIAOXING_NODE_ARCHIVE:-}" ]; then
+    log "Installing portable Node.js from offline archive $XIAOXING_NODE_ARCHIVE ..."
+    fetch_url "$XIAOXING_NODE_ARCHIVE" "$NODE_ARCHIVE_FILE"
+  else
+    CHANNEL="$NODE_VERSION"
+    case "$CHANNEL" in
+      latest-*|v*) ;;
+      *) CHANNEL="v$CHANNEL" ;;
+    esac
+    MIRROR_TRIMMED="${NODE_MIRROR%/}"
+    SHASUMS_URL="$MIRROR_TRIMMED/$CHANNEL/SHASUMS256.txt"
+    SHASUMS_FILE="$NODE_TMP/SHASUMS256.txt"
+    log "Node.js >= 24 not found; resolving official portable Node.js ($TARGET) from $SHASUMS_URL ..."
+    fetch_url "$SHASUMS_URL" "$SHASUMS_FILE"
+
+    MATCH_LINE="$(tr -d '\r' < "$SHASUMS_FILE" | grep -E "[[:space:]]+node-v[0-9]+\\.[0-9]+\\.[0-9]+-${TARGET}\\.tar\\.gz\$" | head -n 1 || true)"
+    [ -n "$MATCH_LINE" ] || fail "Could not find a ${TARGET}.tar.gz entry in $SHASUMS_URL"
+    EXPECTED_SHA="$(printf '%s' "$MATCH_LINE" | awk '{print $1}')"
+    NODE_FILENAME="$(printf '%s' "$MATCH_LINE" | awk '{print $2}')"
+    NODE_DL_URL="$MIRROR_TRIMMED/$CHANNEL/$NODE_FILENAME"
+
+    log "Downloading $NODE_FILENAME (isolated under $RUNTIME_NODE_DIR; no root required) ..."
+    fetch_url "$NODE_DL_URL" "$NODE_ARCHIVE_FILE"
+
+    ACTUAL_SHA="$(compute_sha256 "$NODE_ARCHIVE_FILE")"
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+      fail "SHA-256 mismatch for $NODE_FILENAME (expected $EXPECTED_SHA, got $ACTUAL_SHA)"
+    fi
+    log "Verified SHA-256 checksum for $NODE_FILENAME."
+  fi
+
+  tar -xzf "$NODE_ARCHIVE_FILE" -C "$NODE_EXTRACT" || fail "Failed to extract Node.js archive"
+
+  SOURCE_NODE=""
+  if [ -x "$NODE_EXTRACT/bin/node" ]; then
+    SOURCE_NODE="$NODE_EXTRACT"
+  else
+    for cand in "$NODE_EXTRACT"/*; do
+      if [ -x "$cand/bin/node" ]; then
+        SOURCE_NODE="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$SOURCE_NODE" ] || fail "Extracted Node.js archive did not contain bin/node"
+
+  mkdir -p "$(dirname "$RUNTIME_NODE_DIR")"
+  NODE_STAGING="${RUNTIME_NODE_DIR}.new.$$"
+  NODE_BACKUP="${RUNTIME_NODE_DIR}.old.$$"
+  rm -rf "$NODE_STAGING" "$NODE_BACKUP"
+  mv "$SOURCE_NODE" "$NODE_STAGING"
+
+  NEW_VER="$("$NODE_STAGING/bin/node" -v 2>/dev/null || true)"
+  [ -n "$NEW_VER" ] || fail "Downloaded portable Node.js failed to execute ($NODE_STAGING/bin/node)"
+
+  if [ -d "$RUNTIME_NODE_DIR" ]; then
+    mv "$RUNTIME_NODE_DIR" "$NODE_BACKUP"
+  fi
+  if ! mv "$NODE_STAGING" "$RUNTIME_NODE_DIR"; then
+    if [ -d "$NODE_BACKUP" ]; then
+      mv "$NODE_BACKUP" "$RUNTIME_NODE_DIR" || true
+    fi
+    fail "Failed to install portable Node.js into $RUNTIME_NODE_DIR"
+  fi
+  rm -rf "$NODE_BACKUP" "$NODE_EXTRACT_PARENT"
+  NODE_EXTRACT_PARENT=""
+
+  XIAOXING_NODE="$RUNTIME_NODE_DIR/bin/node"
+  export XIAOXING_NODE
+  PATH="$RUNTIME_NODE_DIR/bin:$PATH"
+  export PATH
+  log "Portable Node.js $NEW_VER installed to $RUNTIME_NODE_DIR"
+}
+
+ensure_node_runtime() {
+  if [ -n "${XIAOXING_NODE:-}" ] && [ -x "$XIAOXING_NODE" ]; then
+    PATH="$(dirname "$XIAOXING_NODE"):$PATH"
+    export PATH
+    return 0
+  fi
+  if [ -x "$RUNTIME_NODE_DIR/bin/node" ] && node_version_compatible "$RUNTIME_NODE_DIR/bin/node"; then
+    XIAOXING_NODE="$RUNTIME_NODE_DIR/bin/node"
+    export XIAOXING_NODE
+    PATH="$RUNTIME_NODE_DIR/bin:$PATH"
+    export PATH
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    SYS_NODE="$(command -v node)"
+    if node_version_compatible "$SYS_NODE" && command -v npm >/dev/null 2>&1; then
+      return 0
+    fi
+    SYS_VER="$("$SYS_NODE" -v 2>/dev/null || printf 'unknown')"
+    if [ "$AUTO_NODE" = "0" ]; then
+      log "WARNING: System Node.js ($SYS_VER) or npm does not meet DSH requirement (^24.22.3 || >=26.13.1; XIAOXING_AUTO_NODE=0)."
+      return 0
+    fi
+    log "System Node.js ($SYS_VER) or npm is missing/older than DSH requirement (^24.22.3 || >=26.13.1); installing isolated portable Node.js 24..."
+    install_portable_node
+    return 0
+  fi
+  if [ "$AUTO_NODE" = "0" ]; then
+    if [ -x "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" ]; then
+      return 0
+    fi
+    fail "Node.js (>= 24.22.3) was not found and XIAOXING_AUTO_NODE=0. Install Node.js first (https://nodejs.org) or set XIAOXING_NODE=/path/to/node."
+  fi
+  install_portable_node
+}
+
 command -v tar >/dev/null 2>&1 || fail "tar is required to unpack the standalone CLI archive."
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xiaoxing-install.XXXXXX")"
+ensure_node_runtime
 ARCHIVE_FILE="$TMP_DIR/gateway.tar.gz"
 EXTRACT_DIR="$TMP_DIR/extracted"
 mkdir -p "$EXTRACT_DIR"
 
 log "Fetching standalone CLI from $ARCHIVE_URL ..."
-download_archive "$ARCHIVE_FILE"
+fetch_url "$ARCHIVE_URL" "$ARCHIVE_FILE"
 
 tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR" || fail "Failed to extract archive $ARCHIVE_FILE"
 
@@ -137,9 +314,15 @@ if ! mv "$STAGING_DEPLOY" "$TARGET_DEPLOY"; then
 fi
 rm -rf "$BACKUP_DEPLOY"
 
-# Create optional ~/.local/bin/xiaoxing convenience link when directory exists and is writable.
-if [ -d "$HOME/.local/bin" ] && [ -w "$HOME/.local/bin" ]; then
-  ln -sf "$TARGET_DEPLOY/xiaoxing.sh" "$HOME/.local/bin/xiaoxing" 2>/dev/null || true
+# Create ~/.local/bin/xiaoxing convenience link when ~/.local/bin exists or is on PATH (e.g. Fedora/Ubuntu).
+LOCAL_BIN="$HOME/.local/bin"
+case ":${PATH:-}:" in
+  *":$LOCAL_BIN:"*)
+    mkdir -p "$LOCAL_BIN" 2>/dev/null || true
+    ;;
+esac
+if [ -d "$LOCAL_BIN" ] && [ -w "$LOCAL_BIN" ]; then
+  ln -sf "$TARGET_DEPLOY/xiaoxing.sh" "$LOCAL_BIN/xiaoxing" 2>/dev/null || true
 fi
 
 RUNNER="$TARGET_DEPLOY/xiaoxing.sh"
@@ -150,20 +333,27 @@ if [ "$#" -gt 0 ]; then
   exec "$RUNNER" "$@"
 fi
 
+DISPLAY_CMD="sh \"$RUNNER\""
+if [ -L "$LOCAL_BIN/xiaoxing" ]; then
+  case ":${PATH:-}:" in
+    *":$LOCAL_BIN:"*) DISPLAY_CMD="xiaoxing" ;;
+  esac
+fi
+
 cat >&2 <<EOF
 
 XiaoxingBot Gateway standalone CLI is ready!
 Run one of the following commands to continue:
 
   # Preview a full from-scratch Web setup (no files/processes modified):
-  sh "$RUNNER" setup --mode web --dry-run
+  $DISPLAY_CMD setup --mode web --dry-run
 
   # Install DSH Web + register loopback instance + install @xiaoxing/gateway + start:
-  sh "$RUNNER" setup --mode web --start
+  $DISPLAY_CMD setup --mode web --start
 
   # Discover existing DSH installations (read-only):
-  sh "$RUNNER" discover
+  $DISPLAY_CMD discover
 
   # Show all CLI commands:
-  sh "$RUNNER" --help
+  $DISPLAY_CMD --help
 EOF

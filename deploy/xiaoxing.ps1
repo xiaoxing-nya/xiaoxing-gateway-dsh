@@ -29,6 +29,11 @@ function Resolve-NodeRuntime {
   if ($env:XIAOXING_NODE -and (Test-Path -LiteralPath $env:XIAOXING_NODE)) {
     return @{ Path = $env:XIAOXING_NODE; IsElectron = $false }
   }
+  $dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+  $managedNode = Join-Path $dshHome 'xiaoxing\runtime\node\node.exe'
+  if (Test-Path -LiteralPath $managedNode) {
+    return @{ Path = $managedNode; IsElectron = $false }
+  }
   $pathNode = Get-Command 'node' -ErrorAction SilentlyContinue
   if ($pathNode -and $pathNode.Source) {
     return @{ Path = $pathNode.Source; IsElectron = $false }
@@ -62,5 +67,9 @@ if ($Runtime.IsElectron) {
   exit $proc.ExitCode
 }
 
+$RuntimeDir = Split-Path -Parent $Runtime.Path
+if ($RuntimeDir -and ($env:PATH -notlike "$RuntimeDir;*")) {
+  $env:PATH = "$RuntimeDir;$env:PATH"
+}
 & $Runtime.Path $CliEntry @ForwardArgs
 exit $LASTEXITCODE

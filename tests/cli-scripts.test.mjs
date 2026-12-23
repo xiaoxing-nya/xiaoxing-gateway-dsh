@@ -140,6 +140,17 @@ test('install.sh and install.ps1 remote bootstrappers use LF, pass syntax check,
   assert.match(ps1Text, /xiaoxing-nya\/xiaoxing-gateway-dsh/)
   assert.match(shText, /XIAOXING_ARCHIVE_URL/)
   assert.match(ps1Text, /XIAOXING_ARCHIVE_URL/)
+  assert.match(shText, /SHASUMS256\.txt/)
+  assert.match(ps1Text, /SHASUMS256\.txt/)
+  assert.match(shText, /XIAOXING_AUTO_NODE/)
+  assert.match(ps1Text, /XIAOXING_AUTO_NODE/)
+
+  // Verify xiaoxing.sh resolves symlinks and discovers managed portable Node runtime
+  const xiaoxingShText = await readFile(join(ROOT, 'deploy', 'xiaoxing.sh'), 'utf8')
+  assert.match(xiaoxingShText, /readlink/)
+  assert.match(xiaoxingShText, /xiaoxing\/runtime\/node\/bin/)
+  const xiaoxingPs1Text = await readFile(join(ROOT, 'deploy', 'xiaoxing.ps1'), 'utf8')
+  assert.match(xiaoxingPs1Text, /xiaoxing\\runtime\\node\\node\.exe/)
 
   if (process.platform === 'win32') {
     // Parse install.ps1 via PowerShell AST parser (no execution, zero network)
