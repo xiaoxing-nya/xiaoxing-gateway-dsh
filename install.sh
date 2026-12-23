@@ -18,6 +18,7 @@
 #   XIAOXING_NODE_VERSION  Node.js release folder/version (default: latest-v24.x, e.g. v24.24.0)
 #   XIAOXING_NODE_MIRROR   Base dist URL for official Node.js binaries (default: https://nodejs.org/dist)
 #   XIAOXING_NODE_ARCHIVE  Offline local .tar.gz Node.js archive path (skips network download)
+#   XIAOXING_NO_MODIFY_PATH Set to 1 to skip updating shell profile rc with ~/.local/bin
 
 set -eu
 
@@ -101,16 +102,29 @@ node_version_compatible() {
   BIN="$1"
   VER="$("$BIN" -v 2>/dev/null || true)"
   VER="${VER#v}"
+  VER="${VER%%-*}"
+  VER="${VER%%+*}"
   case "$VER" in
     *[!0-9.]*|'') return 1 ;;
+    *.*.*) ;;
+    *) return 1 ;;
   esac
   MAJOR=$(printf '%s' "$VER" | cut -d. -f1)
   MINOR=$(printf '%s' "$VER" | cut -d. -f2)
-  [ -n "$MAJOR" ] && [ -n "$MINOR" ] || return 1
-  if [ "$MAJOR" -gt 24 ]; then
-    return 0
+  PATCH=$(printf '%s' "$VER" | cut -d. -f3)
+  [ -n "$MAJOR" ] && [ -n "$MINOR" ] && [ -n "$PATCH" ] || return 1
+  # Matches DSH engines.node: ^24.22.3 || >=26.13.1
+  if [ "$MAJOR" -eq 24 ]; then
+    if [ "$MINOR" -gt 22 ]; then return 0; fi
+    if [ "$MINOR" -eq 22 ] && [ "$PATCH" -ge 3 ]; then return 0; fi
+    return 1
   fi
-  if [ "$MAJOR" -eq 24 ] && [ "$MINOR" -ge 22 ]; then
+  if [ "$MAJOR" -eq 26 ]; then
+    if [ "$MINOR" -gt 13 ]; then return 0; fi
+    if [ "$MINOR" -eq 13 ] && [ "$PATCH" -ge 1 ]; then return 0; fi
+    return 1
+  fi
+  if [ "$MAJOR" -gt 26 ]; then
     return 0
   fi
   return 1
@@ -168,7 +182,7 @@ install_portable_node() {
     MIRROR_TRIMMED="${NODE_MIRROR%/}"
     SHASUMS_URL="$MIRROR_TRIMMED/$CHANNEL/SHASUMS256.txt"
     SHASUMS_FILE="$NODE_TMP/SHASUMS256.txt"
-    log "Node.js >= 24 not found; resolving official portable Node.js ($TARGET) from $SHASUMS_URL ..."
+    log "Compatible Node.js (^24.22.3 || >=26.13.1) not found; resolving official portable Node.js ($TARGET) from $SHASUMS_URL ..."
     fetch_url "$SHASUMS_URL" "$SHASUMS_FILE"
 
     MATCH_LINE="$(tr -d '\r' < "$SHASUMS_FILE" | grep -E "[[:space:]]+node-v[0-9]+\\.[0-9]+\\.[0-9]+-${TARGET}\\.tar\\.gz\$" | head -n 1 || true)"
@@ -314,19 +328,55 @@ if ! mv "$STAGING_DEPLOY" "$TARGET_DEPLOY"; then
 fi
 rm -rf "$BACKUP_DEPLOY"
 
-# Create ~/.local/bin/xiaoxing convenience link when ~/.local/bin exists or is on PATH (e.g. Fedora/Ubuntu).
+# Always create ~/.local/bin/xiaoxing convenience link when writable (needed on fresh Ubuntu & macOS where ~/.local/bin does not exist yet).
 LOCAL_BIN="$HOME/.local/bin"
+LINK_CREATED=0
+if mkdir -p "$LOCAL_BIN" 2>/dev/null && [ -w "$LOCAL_BIN" ]; then
+  if ln -sf "$TARGET_DEPLOY/xiaoxing.sh" "$LOCAL_BIN/xiaoxing" 2>/dev/null; then
+    LINK_CREATED=1
+  fi
+fi
+
+IN_PATH=0
 case ":${PATH:-}:" in
-  *":$LOCAL_BIN:"*)
-    mkdir -p "$LOCAL_BIN" 2>/dev/null || true
-    ;;
+  *":$LOCAL_BIN:"*) IN_PATH=1 ;;
 esac
-if [ -d "$LOCAL_BIN" ] && [ -w "$LOCAL_BIN" ]; then
-  ln -sf "$TARGET_DEPLOY/xiaoxing.sh" "$LOCAL_BIN/xiaoxing" 2>/dev/null || true
+
+PATH_RC_UPDATED=""
+if [ "$LINK_CREATED" = "1" ] && [ "$IN_PATH" = "0" ] && [ "${XIAOXING_NO_MODIFY_PATH:-0}" != "1" ]; then
+  OS_NAME="$(uname -s 2>/dev/null || printf 'unknown')"
+  SHELL_BASE="$(basename "${SHELL:-sh}")"
+  RC_TARGET=""
+  if [ "$OS_NAME" = "Darwin" ] || [ "$SHELL_BASE" = "zsh" ]; then
+    RC_TARGET="$HOME/.zshrc"
+  elif [ "$SHELL_BASE" = "bash" ] && [ -f "$HOME/.bashrc" ]; then
+    RC_TARGET="$HOME/.bashrc"
+  else
+    RC_TARGET="$HOME/.profile"
+  fi
+  if [ -n "$RC_TARGET" ]; then
+    if [ ! -f "$RC_TARGET" ] || ! grep -F '.local/bin' "$RC_TARGET" >/dev/null 2>&1; then
+      if {
+        printf '\n# Added by xiaoxing-gateway installer\n'
+        printf 'export PATH="$HOME/.local/bin:$PATH"\n'
+      } >> "$RC_TARGET" 2>/dev/null; then
+        PATH_RC_UPDATED="$RC_TARGET"
+      fi
+    fi
+  fi
 fi
 
 RUNNER="$TARGET_DEPLOY/xiaoxing.sh"
 log "Standalone CLI installed to: $RUNNER"
+if [ "$LINK_CREATED" = "1" ]; then
+  log "CLI command linked at: $LOCAL_BIN/xiaoxing"
+  if [ -n "$PATH_RC_UPDATED" ]; then
+    log "Added ~/.local/bin to $PATH_RC_UPDATED for future shells (portable Node stays isolated)."
+  fi
+  if [ "$IN_PATH" = "0" ]; then
+    log "Tip: run 'export PATH=\"\$HOME/.local/bin:\$PATH\"' in this shell (or open a new terminal) to use 'xiaoxing' directly."
+  fi
+fi
 cleanup
 
 if [ "$#" -gt 0 ]; then
@@ -334,10 +384,12 @@ if [ "$#" -gt 0 ]; then
 fi
 
 DISPLAY_CMD="sh \"$RUNNER\""
-if [ -L "$LOCAL_BIN/xiaoxing" ]; then
-  case ":${PATH:-}:" in
-    *":$LOCAL_BIN:"*) DISPLAY_CMD="xiaoxing" ;;
-  esac
+if [ "$LINK_CREATED" = "1" ]; then
+  if [ "$IN_PATH" = "1" ]; then
+    DISPLAY_CMD="xiaoxing"
+  else
+    DISPLAY_CMD="$LOCAL_BIN/xiaoxing"
+  fi
 fi
 
 cat >&2 <<EOF

@@ -14,6 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isPidAlive, pathExists, restoreScopedFiles, snapshotScopedFiles, withFileLock } from './fs-atomic.mjs'
 import { safeErrorMessage } from './redact.mjs'
@@ -184,8 +185,14 @@ export async function runTransaction(store, spec) {
         installationId: spec.installationId ?? null,
         irreversibleAfter: Boolean(spec.irreversibleMigration),
       })
-      tx.snapshotId = snap.snapshotId
-      await recordStep('snapshot', 'ok', `${snap.snapshotId} (${snap.copiedFiles.length} file(s))`)
+      if (spec.skipEmptySnapshot && Array.isArray(snap.copiedFiles) && snap.copiedFiles.length === 0) {
+        await rm(store.snapshotDir(snap.snapshotId), { recursive: true, force: true }).catch(() => {})
+        tx.snapshotId = null
+        await recordStep('snapshot', 'skipped', 'No existing target config files to snapshot before initial creation')
+      } else {
+        tx.snapshotId = snap.snapshotId
+        await recordStep('snapshot', 'ok', `${snap.snapshotId} (${snap.copiedFiles.length} file(s))`)
+      }
     }
 
     // 3. Apply mutation + health verification

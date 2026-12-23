@@ -108,6 +108,7 @@ export function apply(ctx, config = {}) {
   const pluginCoordinator = new SuitePluginCoordinator({
     getPluginManager: () => ctx.get?.('pluginManager'),
     getDshVersion: () => bridge.getDshVersion(),
+    getProfileDir: () => bridge.getProfileDir(),
   })
 
   const gatewayService = new XiaoxingGatewayService({

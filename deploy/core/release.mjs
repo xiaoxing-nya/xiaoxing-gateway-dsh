@@ -14,6 +14,9 @@ import { stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { pathExists, readJsonSafe } from './fs-atomic.mjs'
 
+/** Required Node.js runtime engine range matching `@deepseek-ai/dsh` and `@xiaoxing/gateway`. */
+export const REQUIRED_NODE_ENGINE = '^24.22.3 || >=26.13.1'
+
 /**
  * Parse a SemVer version string including prerelease identifiers (e.g. `0.3.0-rc.4`).
  * @param {string} raw
@@ -79,14 +82,19 @@ function satisfiesComparator(ver, rawComp) {
     if (base.major > 0) upper = { major: base.major + 1, minor: 0, patch: 0, prerelease: [] }
     else if (base.minor > 0) upper = { major: 0, minor: base.minor + 1, patch: 0, prerelease: [] }
     else upper = { major: 0, minor: 0, patch: base.patch + 1, prerelease: [] }
-    return compareSemver(ver, upper) < 0
+    // Compare core tuple against upper bound so e.g. 25.0.0-alpha.1 never satisfies ^24.22.3.
+    if (ver.major !== upper.major) return ver.major < upper.major
+    if (ver.minor !== upper.minor) return ver.minor < upper.minor
+    return ver.patch < upper.patch
   }
   if (comp.startsWith('~')) {
     const base = parseSemver(comp.slice(1))
     if (!base) return false
     if (compareSemver(ver, base) < 0) return false
     const upper = { major: base.major, minor: base.minor + 1, patch: 0, prerelease: [] }
-    return compareSemver(ver, upper) < 0
+    if (ver.major !== upper.major) return ver.major < upper.major
+    if (ver.minor !== upper.minor) return ver.minor < upper.minor
+    return ver.patch < upper.patch
   }
   for (const [op, fn] of [
     ['>=', c => c >= 0],
@@ -134,6 +142,44 @@ export function checkDshCompatibility(runtimeVersion, range) {
   return {
     compatible: false,
     reason: `Runtime DSH ${runtimeVersion} does not satisfy required engines.dsh range "${range}".`,
+  }
+}
+
+/**
+ * Check whether a Node.js runtime version satisfies DSH's required Node engine range
+ * (`^24.22.3 || >=26.13.1` by default).
+ * @param {string} nodeVersion
+ * @param {string} [range=REQUIRED_NODE_ENGINE]
+ * @returns {{ compatible: boolean, version: string, requiredRange: string, reason: string }}
+ */
+export function checkNodeCompatibility(nodeVersion, range = REQUIRED_NODE_ENGINE) {
+  const cleanVersion = typeof nodeVersion === 'string' ? nodeVersion.trim().replace(/^v/u, '') : String(nodeVersion ?? '')
+  const parsed = parseSemver(cleanVersion)
+  if (!parsed) {
+    return {
+      compatible: false,
+      version: cleanVersion || 'unknown',
+      requiredRange: range,
+      reason: `Unparseable Node.js version: ${JSON.stringify(nodeVersion)}`,
+    }
+  }
+  const orGroups = String(range).split('||').map(s => s.trim()).filter(Boolean)
+  for (const group of orGroups) {
+    const parts = group.split(/\s+/u).filter(Boolean)
+    if (parts.length > 0 && parts.every(part => satisfiesComparator(parsed, part))) {
+      return {
+        compatible: true,
+        version: cleanVersion,
+        requiredRange: range,
+        reason: `Node.js v${cleanVersion} satisfies required range "${range}".`,
+      }
+    }
+  }
+  return {
+    compatible: false,
+    version: cleanVersion,
+    requiredRange: range,
+    reason: `Node.js v${cleanVersion} does not satisfy required range "${range}".`,
   }
 }
 

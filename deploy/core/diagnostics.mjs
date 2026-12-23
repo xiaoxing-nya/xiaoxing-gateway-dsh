@@ -18,7 +18,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { readJsonSafe } from './fs-atomic.mjs'
 import { sanitizeValue } from './redact.mjs'
-import { checkDshCompatibility } from './release.mjs'
+import { REQUIRED_NODE_ENGINE, checkDshCompatibility, checkNodeCompatibility, parseSemver } from './release.mjs'
 import { detectInterruptedTransactions } from './transactions.mjs'
 
 /**
@@ -58,18 +58,64 @@ export async function runDiagnostics(context) {
     liveStatus = null,
     livePlugins = null,
     commandState = null,
+    nodeVersion = process.versions.node,
     mode = 'quick',
     caller = 'cli',
   } = context
 
   const findings = []
+  const checks = []
   const caps = platform.getCapabilities()
+
+  // 0. Node.js runtime compatibility check (^24.22.3 || >=26.13.1)
+  const nodeCompat = checkNodeCompatibility(nodeVersion, REQUIRED_NODE_ENGINE)
+  const parsedNode = parseSemver(nodeCompat.version)
+  if (!nodeCompat.compatible) {
+    const isCritical = !parsedNode || parsedNode.major < 24
+    findings.push({
+      id: 'DIAG_NODE_VERSION_INCOMPATIBLE',
+      category: 'runtime',
+      severity: isCritical ? 'error' : 'warning',
+      title: `Node.js v${nodeCompat.version} does not satisfy DSH requirement (${REQUIRED_NODE_ENGINE})`,
+      evidence: {
+        nodeVersion: nodeCompat.version,
+        requiredRange: REQUIRED_NODE_ENGINE,
+        executablePath: process.execPath,
+      },
+      impact: 'DSH npm install emits EBADENGINE warnings and unsupported Node.js releases may break runtime APIs.',
+      recommendation: 'Re-run install.sh / install.ps1 to install isolated portable Node.js 24 under ~/.dsh/xiaoxing/runtime/node, or upgrade system Node.js to >= 24.22.3.',
+      autoFixable: false,
+      cliOnly: true,
+      requiresPrivilege: false,
+      requiresRestart: true,
+      recoveryConditions: 'Install a Node.js version satisfying ^24.22.3 || >=26.13.1.',
+      repairActionId: null,
+    })
+    checks.push({
+      id: 'CHECK_NODE_RUNTIME',
+      category: 'runtime',
+      status: isCritical ? 'fail' : 'warn',
+      title: 'Node.js runtime version',
+      detail: nodeCompat.reason,
+      params: { version: nodeCompat.version, requiredRange: REQUIRED_NODE_ENGINE },
+    })
+  } else {
+    checks.push({
+      id: 'CHECK_NODE_RUNTIME',
+      category: 'runtime',
+      status: 'pass',
+      title: 'Node.js runtime version',
+      detail: nodeCompat.reason,
+      params: { version: nodeCompat.version, requiredRange: REQUIRED_NODE_ENGINE },
+    })
+  }
 
   // 1. Runtime / Host program health (CLI-only repairs!)
   if (installation) {
     const exePath = installation.executablePath || installation.cliPath
-    const exeOk = exePath ? await platform.checkExecutableExists(exePath) : false
-    if (!exeOk) {
+    const isSyntheticCurrent = installation.id === 'current' && !exePath
+    const exeOk = isSyntheticCurrent ? null : (exePath ? await platform.checkExecutableExists(exePath) : false)
+    if (exeOk === false) {
       findings.push({
         id: 'DIAG_HOST_EXECUTABLE_MISSING',
         category: 'runtime',
@@ -84,6 +130,32 @@ export async function runDiagnostics(context) {
         requiresRestart: true,
         recoveryConditions: 'Valid DSH release artifact or offline directory matching the installation version.',
         repairActionId: 'repair_host_reinstall_same_version',
+      })
+      checks.push({
+        id: 'CHECK_HOST_EXECUTABLE',
+        category: 'runtime',
+        status: 'fail',
+        title: 'DSH host executable',
+        detail: `Executable not found at ${exePath ?? '(unset)'}.`,
+        params: { version: installation.version ?? 'unknown' },
+      })
+    } else if (exeOk === true) {
+      checks.push({
+        id: 'CHECK_HOST_EXECUTABLE',
+        category: 'runtime',
+        status: 'pass',
+        title: 'DSH host executable',
+        detail: `Verified ${installation.kind ?? 'host'} binary (DSH ${installation.version ?? 'unknown'}).`,
+        params: { version: installation.version ?? 'unknown', kind: installation.kind ?? 'host' },
+      })
+    } else {
+      checks.push({
+        id: 'CHECK_HOST_EXECUTABLE',
+        category: 'runtime',
+        status: 'info',
+        title: 'DSH host executable',
+        detail: `Running inside current Host (DSH ${installation.version ?? 'unknown'}); standalone installation path not registered.`,
+        params: { version: installation.version ?? 'unknown' },
       })
     }
     if (profile && !existsSync(profile.profileDir)) {
@@ -104,15 +176,35 @@ export async function runDiagnostics(context) {
         recoveryConditions: 'Initialize profile through official DSH launcher.',
         repairActionId: null,
       })
+      checks.push({
+        id: 'CHECK_PROFILE_DIR',
+        category: 'runtime',
+        status: 'warn',
+        title: 'DSH profile directory',
+        detail: `Profile "${profile.name}" directory does not exist yet.`,
+        params: { profile: profile.name },
+      })
+    } else if (profile) {
+      checks.push({
+        id: 'CHECK_PROFILE_DIR',
+        category: 'runtime',
+        status: 'pass',
+        title: 'DSH profile directory',
+        detail: `Profile "${profile.name}" directory exists.`,
+        params: { profile: profile.name },
+      })
     }
   }
 
   // 2. Plugin corruption / incompatibility / startup failure
   const runtimeVersion = installation?.version ?? 'unknown'
   const pluginsToInspect = Array.isArray(livePlugins) ? livePlugins : await inspectOfflineProfilePlugins(profile)
+  let pluginErrors = 0
+  let pluginIncompatible = 0
   for (const plugin of pluginsToInspect) {
     const isXx = isXiaoxingPackage(plugin.name)
     if (plugin.error) {
+      pluginErrors += 1
       findings.push({
         id: `DIAG_PLUGIN_ERROR:${plugin.name}`,
         category: 'plugin',
@@ -135,6 +227,7 @@ export async function runDiagnostics(context) {
     } else if (plugin.enginesDsh && runtimeVersion !== 'unknown') {
       const compat = checkDshCompatibility(runtimeVersion, plugin.enginesDsh)
       if (!compat.compatible) {
+        pluginIncompatible += 1
         findings.push({
           id: `DIAG_PLUGIN_INCOMPATIBLE:${plugin.name}`,
           category: 'plugin',
@@ -155,6 +248,16 @@ export async function runDiagnostics(context) {
       }
     }
   }
+  checks.push({
+    id: 'CHECK_SUITE_PLUGINS',
+    category: 'plugin',
+    status: (pluginErrors > 0 || pluginIncompatible > 0) ? 'fail' : 'pass',
+    title: 'Installed plugins & engines.dsh compatibility',
+    detail: (pluginErrors > 0 || pluginIncompatible > 0)
+      ? `${pluginsToInspect.length} inspected: ${pluginErrors} load error(s), ${pluginIncompatible} incompatible.`
+      : `${pluginsToInspect.length} plugin(s) inspected against DSH ${runtimeVersion}; all compatible.`,
+    params: { total: pluginsToInspect.length, errors: pluginErrors, incompatible: pluginIncompatible, runtimeVersion },
+  })
 
   // 3. Config corruption & stale autostart path
   if (commandState?.loadError) {
@@ -176,7 +279,9 @@ export async function runDiagnostics(context) {
   }
   if (instance?.autostartPolicy?.enabled && installation && profile) {
     const autoCheck = await platform.queryAutostart(instance, installation, profile)
+    let autoWarn = false
     if (autoCheck.executableExists === false || autoCheck.targetPathExists === false) {
+      autoWarn = true
       findings.push({
         id: 'DIAG_AUTOSTART_STALE',
         category: 'autostart',
@@ -194,6 +299,7 @@ export async function runDiagnostics(context) {
       })
     }
     if (instance.autostartPolicy.scope === 'boot' && !caps.isElevated) {
+      autoWarn = true
       findings.push({
         id: 'DIAG_PRIVILEGE_INSUFFICIENT_BOOT_AUTOSTART',
         category: 'privilege',
@@ -210,12 +316,33 @@ export async function runDiagnostics(context) {
         repairActionId: null,
       })
     }
+    checks.push({
+      id: 'CHECK_AUTOSTART',
+      category: 'autostart',
+      status: autoWarn ? 'warn' : 'pass',
+      title: 'OS autostart registration',
+      detail: autoWarn
+        ? `Autostart (${autoCheck.managerKind}) requires attention.`
+        : `Autostart configured (${autoCheck.managerKind}).`,
+      params: { enabled: true, managerKind: autoCheck.managerKind },
+    })
+  } else if (mode === 'full') {
+    checks.push({
+      id: 'CHECK_AUTOSTART',
+      category: 'autostart',
+      status: 'info',
+      title: 'OS autostart registration',
+      detail: 'OS autostart is disabled (manual launch).',
+      params: { enabled: false },
+    })
   }
 
   // 4. Duplicate writable profile / port conflict checks
+  let multiConflicts = 0
   if (instance && allInstances.length > 1) {
     const sameProfile = allInstances.filter(other => other.id !== instance.id && other.profileId === instance.profileId)
     if (sameProfile.length > 0 && profile?.writable !== false) {
+      multiConflicts += 1
       findings.push({
         id: 'DIAG_DUPLICATE_WRITABLE_PROFILE',
         category: 'conflict',
@@ -240,6 +367,7 @@ export async function runDiagnostics(context) {
         && (other.launchConfig?.host || '127.0.0.1') === (instance.launchConfig?.host || '127.0.0.1'),
       )
       if (samePort.length > 0) {
+        multiConflicts += 1
         findings.push({
           id: 'DIAG_PORT_CONFLICT',
           category: 'conflict',
@@ -258,6 +386,18 @@ export async function runDiagnostics(context) {
       }
     }
   }
+  if (mode === 'full') {
+    checks.push({
+      id: 'CHECK_MULTI_INSTANCE',
+      category: 'conflict',
+      status: multiConflicts > 0 ? 'warn' : 'pass',
+      title: 'Profile & listener port isolation',
+      detail: multiConflicts > 0
+        ? `${multiConflicts} profile or listener port conflict(s) across registered instances.`
+        : `No profile or listener port conflicts (${Math.max(1, allInstances.length)} instance(s)).`,
+      params: { conflicts: multiConflicts, instanceCount: Math.max(1, allInstances.length) },
+    })
+  }
   if (liveStatus?.healthState === 'unresponsive' || liveStatus?.healthState === 'start_failed') {
     findings.push({
       id: 'DIAG_INSTANCE_UNHEALTHY',
@@ -273,6 +413,24 @@ export async function runDiagnostics(context) {
       requiresRestart: true,
       recoveryConditions: 'Verify port availability, plugin errors, and host binary integrity before restarting.',
       repairActionId: null,
+    })
+  }
+  if (liveStatus) {
+    const hs = liveStatus.healthState ?? 'unknown'
+    const statusLevel = hs === 'healthy' ? 'pass'
+      : (hs === 'unresponsive' || hs === 'start_failed' ? 'fail' : (hs === 'stopped' ? 'info' : 'warn'))
+    checks.push({
+      id: 'CHECK_INSTANCE_HEALTH',
+      category: 'runtime',
+      status: statusLevel,
+      title: 'Instance process & health status',
+      detail: `desired=${liveStatus.desiredState ?? 'unknown'}, process=${liveStatus.processState ?? 'unknown'}, health=${hs}${liveStatus.verifiedPid ? ` (pid ${liveStatus.verifiedPid})` : ''}`,
+      params: {
+        desiredState: liveStatus.desiredState ?? 'unknown',
+        processState: liveStatus.processState ?? 'unknown',
+        healthState: hs,
+        verifiedPid: liveStatus.verifiedPid ?? null,
+      },
     })
   }
 
@@ -299,6 +457,16 @@ export async function runDiagnostics(context) {
       repairActionId: (!tx.irreversibleMigration && tx.snapshotId) ? `recover_tx:${tx.id}` : null,
     })
   }
+  checks.push({
+    id: 'CHECK_TRANSACTIONS',
+    category: 'transaction',
+    status: interrupted.length > 0 ? 'fail' : 'pass',
+    title: 'Update transaction journal',
+    detail: interrupted.length > 0
+      ? `${interrupted.length} interrupted transaction(s) require recovery.`
+      : 'No interrupted update transactions found.',
+    params: { interrupted: interrupted.length },
+  })
 
   // 6. Command anomalies
   if (commandState) {
@@ -372,6 +540,59 @@ export async function runDiagnostics(context) {
         repairActionId: null,
       })
     }
+    const cmdStatus = commandState.loadError ? 'fail'
+      : ((!commandState.nativeAvailable || conflicts.length > 0) ? 'warn' : 'pass')
+    checks.push({
+      id: 'CHECK_COMMAND_CONFIG',
+      category: 'commands',
+      status: cmdStatus,
+      title: 'Managed slash commands & conflicts',
+      detail: commandState.loadError
+        ? 'Command configuration file is corrupted.'
+        : (!commandState.nativeAvailable
+          ? 'DSH native commands service is unavailable in this profile.'
+          : (conflicts.length > 0
+            ? `${conflicts.length} command conflict(s) detected.`
+            : 'Native commands active with 0 conflicts.')),
+      params: {
+        nativeAvailable: Boolean(commandState.nativeAvailable),
+        conflicts: conflicts.length,
+        shadows: shadows.length,
+        orphans: commandState.orphanCount ?? 0,
+      },
+    })
+    if (mode === 'full') {
+      checks.push({
+        id: 'CHECK_COMMAND_SHADOWS_ORPHANS',
+        category: 'commands',
+        status: (shadows.length > 0 || (commandState.orphanCount ?? 0) > 0) ? 'info' : 'pass',
+        title: 'Agent-scoped shadows & preserved overrides',
+        detail: `${shadows.length} agent shadow(s), ${commandState.orphanCount ?? 0} preserved orphan override(s).`,
+        params: { shadows: shadows.length, orphans: commandState.orphanCount ?? 0 },
+      })
+    }
+  }
+
+  // 7. Full-mode scoped configuration backups summary
+  if (mode === 'full') {
+    let usableSnapshots = 0
+    let totalSnapshots = 0
+    try {
+      const snaps = await store.listSnapshots(50)
+      const scoped = instance?.id ? snaps.filter(s => !s.instanceId || s.instanceId === instance.id) : snaps
+      totalSnapshots = scoped.length
+      usableSnapshots = scoped.filter(s => Array.isArray(s.copiedFiles) && s.copiedFiles.length > 0).length
+    } catch {}
+    checks.push({
+      id: 'CHECK_SNAPSHOTS',
+      category: 'backup',
+      status: usableSnapshots > 0 ? 'pass' : 'info',
+      title: 'Scoped configuration snapshots',
+      detail: usableSnapshots > 0
+        ? `${usableSnapshots} restorable snapshot(s) available (user data excluded).`
+        : 'No restorable configuration snapshots created yet.',
+      params: { usable: usableSnapshots, total: totalSnapshots },
+    })
   }
 
   // Mark frontend availability cleanly so the UI never offers CLI-only host repairs.
@@ -386,6 +607,10 @@ export async function runDiagnostics(context) {
     warning: annotatedFindings.filter(f => f.severity === 'warning').length,
     info: annotatedFindings.filter(f => f.severity === 'info').length,
     autoFixable: annotatedFindings.filter(f => f.autoFixable && f.allowedForCaller).length,
+    checksTotal: checks.length,
+    checksPassed: checks.filter(c => c.status === 'pass').length,
+    checksWarn: checks.filter(c => c.status === 'warn').length,
+    checksFail: checks.filter(c => c.status === 'fail').length,
   }
 
   return {
@@ -395,6 +620,7 @@ export async function runDiagnostics(context) {
     instanceId: instance?.id ?? null,
     healthy: counts.error === 0,
     counts,
+    checks,
     findings: annotatedFindings,
   }
 }

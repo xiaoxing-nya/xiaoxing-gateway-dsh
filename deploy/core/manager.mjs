@@ -32,6 +32,14 @@ const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 const RUNNER_SCRIPT = join(CURRENT_DIR, 'runner.mjs')
 const REPO_ROOT_CANDIDATE = resolve(CURRENT_DIR, '..', '..')
 export const DEFAULT_GATEWAY_GIT_SPEC = 'github:xiaoxing-nya/xiaoxing-gateway-dsh'
+/** Scoped non-user-data profile configuration files eligible for backups & transactional rollback. */
+export const PROFILE_CONFIG_SNAPSHOT_PATHS = Object.freeze([
+  'package.json',
+  'cordis.yml',
+  'cordis.yaml',
+  'cordis.patch.yml',
+  'profile.json',
+])
 
 function makeError(code, message, details) {
   const err = new Error(message)
@@ -320,6 +328,27 @@ export class GatewayManager {
       inCurrentHostProcess,
     })
 
+    // Persist lastHealthyAt whenever runtime health is genuinely verified as healthy.
+    if (status.healthState === 'healthy') {
+      const prevTs = instance.runtimeMeta?.lastHealthyAt ? Date.parse(instance.runtimeMeta.lastHealthyAt) : 0
+      const nowMs = Date.now()
+      if (!prevTs || (nowMs - prevTs) >= 15_000) {
+        const nowIso = new Date(nowMs).toISOString()
+        instance.runtimeMeta = { ...instance.runtimeMeta, lastHealthyAt: nowIso }
+        try {
+          await this.store.mutateRegistry(reg => {
+            if (reg.instances[instance.id]) {
+              reg.instances[instance.id].runtimeMeta = {
+                ...reg.instances[instance.id].runtimeMeta,
+                lastHealthyAt: nowIso,
+              }
+            }
+            return reg
+          })
+        } catch {}
+      }
+    }
+
     const autostart = installation && profile
       ? await this.platform.queryAutostart(instance, installation, profile)
       : null
@@ -340,7 +369,7 @@ export class GatewayManager {
   /**
    * Start an instance, setting `desiredState: 'running'` and checking concurrent writable profile safety.
    */
-  async startInstance(instanceId, { dryRun = false } = {}) {
+  async startInstance(instanceId, { dryRun = false, waitForHealthy = true, healthTimeoutMs = 8000 } = {}) {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: true })
     const { instance, installation, profile, allInstances } = target
 
@@ -362,6 +391,7 @@ export class GatewayManager {
       logDir: this.store.logsDir,
       stateDir: this.store.stateDir,
     })
+    let liveStatus = null
     if (!dryRun && startRes.ok) {
       await this.store.mutateRegistry(reg => {
         const row = reg.instances[instance.id]
@@ -371,6 +401,20 @@ export class GatewayManager {
         if (typeof startRes.commandHint === 'string') row.runtimeMeta.lastCommandHint = startRes.commandHint
         return reg
       })
+      // Wait briefly for Web HTTP listener readiness so CLI `start` settles cleanly on healthy
+      // and immediately populates `lastHealthyAt` instead of leaving transient `starting`.
+      if (waitForHealthy && instance.mode === 'web' && Number.isInteger(startRes.pid)) {
+        liveStatus = await this.getStatus(instance.id)
+        const deadline = Date.now() + healthTimeoutMs
+        while (
+          Date.now() < deadline
+          && liveStatus?.status?.processState === 'running'
+          && liveStatus?.status?.healthState === 'starting'
+        ) {
+          await new Promise(resolveWait => setTimeout(resolveWait, 300))
+          liveStatus = await this.getStatus(instance.id)
+        }
+      }
       await this.store.appendEvent({
         level: 'info',
         category: 'lifecycle',
@@ -379,7 +423,12 @@ export class GatewayManager {
         message: `Started instance "${instance.id}".`,
       })
     }
-    return { ...startRes, instanceId: instance.id }
+    return {
+      ...startRes,
+      instanceId: instance.id,
+      ...(liveStatus?.status ? { status: liveStatus.status } : {}),
+      ...(liveStatus?.instance?.runtimeMeta?.lastHealthyAt ? { lastHealthyAt: liveStatus.instance.runtimeMeta.lastHealthyAt } : {}),
+    }
   }
 
   /**
@@ -628,10 +677,11 @@ export class GatewayManager {
       snapshotSpec: {
         scope: 'dsh-installation-metadata',
         targetRoot: profile.profileDir,
-        relativePaths: ['package.json', 'cordis.patch.yml'],
+        relativePaths: [...PROFILE_CONFIG_SNAPSHOT_PATHS],
         reason: `Pre-${operation} snapshot for DSH ${installation.version} -> ${targetVersion ?? 'reinstall'}`,
         metadata: { previousVersion: installation.version, targetVersion: targetVersion ?? installation.version },
       },
+      skipEmptySnapshot: operation === 'install',
       preCheck: async () => {
         if (installation.kind === 'desktop' && !artifactInfo && operation !== 'rollback' && operation !== 'uninstall' && !applyHook) {
           const feed = target.installation.platform ? createPlatformAdapter({ platform: installation.platform, arch: installation.arch }).getCapabilities().desktopFeed : null
@@ -1052,6 +1102,29 @@ export class GatewayManager {
       }
     }
 
+    // Create an initial non-empty baseline config snapshot once profile files actually exist on disk.
+    try {
+      const existingFiles = []
+      for (const rel of PROFILE_CONFIG_SNAPSHOT_PATHS) {
+        if (existsSync(join(registered.profile.profileDir, rel))) existingFiles.push(rel)
+      }
+      if (existingFiles.length > 0) {
+        const existingSnaps = await this.store.listSnapshots(20)
+        const hasBaseline = existingSnaps.some(s => s.instanceId === registered.instance.id && Array.isArray(s.copiedFiles) && s.copiedFiles.length > 0)
+        if (!hasBaseline) {
+          const snap = await createScopedSnapshot(this.store, {
+            scope: 'instance-config',
+            targetRoot: registered.profile.profileDir,
+            relativePaths: existingFiles,
+            reason: 'Initial post-setup profile baseline',
+            instanceId: registered.instance.id,
+            installationId: registered.installation.id,
+          })
+          steps.push({ step: 'baseline_snapshot', status: 'ok', snapshotId: snap.snapshotId, files: snap.copiedFiles })
+        }
+      }
+    } catch {}
+
     // Step 5: Optional immediate start
     let startResult = null
     let liveStatus = null
@@ -1160,9 +1233,10 @@ export class GatewayManager {
       snapshotSpec: {
         scope: 'profile-plugin-manifest',
         targetRoot: profile.profileDir,
-        relativePaths: ['package.json', 'cordis.patch.yml'],
+        relativePaths: [...PROFILE_CONFIG_SNAPSHOT_PATHS],
         reason: `Pre-${action} snapshot for ${packageName}`,
       },
+      skipEmptySnapshot: action === 'install',
       preCheck: async () => {
         if (declaredEnginesDsh && installation.version !== 'unknown') {
           const compat = checkDshCompatibility(installation.version, declaredEnginesDsh)
@@ -1372,7 +1446,7 @@ export class GatewayManager {
     const snap = await createScopedSnapshot(this.store, {
       scope: 'instance-config',
       targetRoot: target.profile.profileDir,
-      relativePaths: ['package.json', 'cordis.patch.yml'],
+      relativePaths: [...PROFILE_CONFIG_SNAPSHOT_PATHS],
       reason,
       instanceId: target.instance.id,
       installationId: target.installation.id,

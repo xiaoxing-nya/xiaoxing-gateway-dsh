@@ -30,7 +30,7 @@ dsh plugin add github:xiaoxing-nya/xiaoxing-gateway-dsh
   # 一条命令从 0 预览或安装 DSH Web + @xiaoxing/gateway
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/xiaoxing-nya/xiaoxing-gateway-dsh/main/install.ps1))) setup --mode web --start
   ```
-  若机器尚未安装 Node.js（或版本低于 DSH 要求且缺 `npm`），`install.sh` / `install.ps1` 会自动从官方 `nodejs.org/dist/latest-v24.x` 下载并校验 SHA-256，安装隔离便携版 Node.js 24 到 `~/.dsh/xiaoxing/runtime/node`（**无需 root / 管理员权限、不污染系统环境**）。支持通过 `XIAOXING_ARCHIVE_URL`、`XIAOXING_NODE_MIRROR`、`XIAOXING_NODE_VERSION`、`XIAOXING_NODE_ARCHIVE`、`XIAOXING_AUTO_NODE=0`、`XIAOXING_CLI_DIR`、`XIAOXING_REF` 定制来源；所有写操作均支持 `--dry-run` 预演。
+  若机器尚未安装 Node.js（或系统版本不满足 DSH 要求的 `^24.22.3 || >=26.13.1` 或缺少 `npm`），`install.sh` / `install.ps1` 会自动从官方 `nodejs.org/dist/latest-v24.x` 下载并校验 SHA-256，安装隔离便携版 Node.js 24 到 `~/.dsh/xiaoxing/runtime/node`（**无需 root / 管理员权限、不污染系统环境**），并自动创建 `xiaoxing` 命令入口（Linux/macOS 软链到 `~/.local/bin/xiaoxing`，Windows 创建 `%USERPROFILE%\.dsh\xiaoxing\bin\xiaoxing.cmd`）。支持通过 `XIAOXING_ARCHIVE_URL`、`XIAOXING_NODE_MIRROR`、`XIAOXING_NODE_VERSION`、`XIAOXING_NODE_ARCHIVE`、`XIAOXING_AUTO_NODE=0`、`XIAOXING_NO_MODIFY_PATH=1`、`XIAOXING_CLI_DIR`、`XIAOXING_REF` 定制行为；所有写操作均支持 `--dry-run` 预演。
 
 ## 核心能力
 

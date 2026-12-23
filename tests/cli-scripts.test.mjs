@@ -144,6 +144,14 @@ test('install.sh and install.ps1 remote bootstrappers use LF, pass syntax check,
   assert.match(ps1Text, /SHASUMS256\.txt/)
   assert.match(shText, /XIAOXING_AUTO_NODE/)
   assert.match(ps1Text, /XIAOXING_AUTO_NODE/)
+  // Exact Node.js SemVer patch gate (^24.22.3 || >=26.13.1) & unconditional CLI shim creation
+  assert.match(shText, /PATCH/)
+  assert.match(shText, /-ge 3/)
+  assert.match(shText, /XIAOXING_NO_MODIFY_PATH/)
+  assert.match(ps1Text, /\$patch/)
+  assert.match(ps1Text, /-ge 3/)
+  assert.match(ps1Text, /xiaoxing\.cmd/)
+  assert.match(ps1Text, /XIAOXING_NO_MODIFY_PATH/)
 
   // Verify xiaoxing.sh resolves symlinks and discovers managed portable Node runtime
   const xiaoxingShText = await readFile(join(ROOT, 'deploy', 'xiaoxing.sh'), 'utf8')

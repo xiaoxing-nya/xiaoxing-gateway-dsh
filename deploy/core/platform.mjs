@@ -14,7 +14,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, createWriteStream, existsSync, mkdirSync, openSync } from 'node:fs'
+import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { mkdir, open, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -106,8 +106,8 @@ export function describePlatformCapabilities(env = {}) {
           bootManager: 'windows-service',
           bootRequiresPrivilege: true,
           crashRecoveryByScope: {
-            login: { supported: false, mechanism: 'none', note: 'Windows Task Scheduler logon tasks launch at sign-in without continuous crash-restart supervision.' },
-            boot: { supported: true, mechanism: 'windows-service-recovery', note: 'Windows Service Control Manager supports native failure restart actions (sc failure).' },
+            login: { supported: false, mechanism: 'none', noteKey: 'win32_web_login', note: 'Windows Task Scheduler logon tasks launch at sign-in without continuous crash-restart supervision.' },
+            boot: { supported: true, mechanism: 'windows-service-recovery', noteKey: 'win32_web_boot', note: 'Windows Service Control Manager supports native failure restart actions (sc failure).' },
           },
         },
         desktop: {
@@ -116,7 +116,7 @@ export function describePlatformCapabilities(env = {}) {
           bootManager: null,
           requiresGraphicalSession: true,
           crashRecoveryByScope: {
-            login: { supported: false, mechanism: 'none', note: 'Desktop relies on interactive user graphical session; OS does not auto-restart GUI apps.' },
+            login: { supported: false, mechanism: 'none', noteKey: 'win32_desktop_login', note: 'Desktop relies on interactive user graphical session; OS does not auto-restart GUI apps.' },
           },
         },
       },
@@ -145,6 +145,7 @@ export function describePlatformCapabilities(env = {}) {
             login: {
               supported: systemdRunning,
               mechanism: systemdRunning ? 'systemd-restart-on-failure' : 'none',
+              noteKey: systemdRunning ? 'linux_web_login_systemd' : 'linux_web_login_offline',
               note: systemdRunning
                 ? 'systemd --user unit uses Restart=on-failure (user stop via systemctl stop is not treated as failure).'
                 : 'systemd is offline in this environment (for example, inside a container without PID 1 systemd); unit files can be rendered for preview, but live systemd supervision is unavailable.',
@@ -152,6 +153,7 @@ export function describePlatformCapabilities(env = {}) {
             boot: {
               supported: systemdRunning,
               mechanism: systemdRunning ? 'systemd-restart-on-failure' : 'none',
+              noteKey: systemdRunning ? 'linux_web_boot_systemd' : 'linux_web_boot_offline',
               note: systemdRunning
                 ? 'systemd system unit uses Restart=on-failure (user stop via systemctl stop is not treated as failure).'
                 : 'systemd is offline in this environment (container without PID 1 systemd); live boot-service activation is unavailable.',
@@ -164,7 +166,7 @@ export function describePlatformCapabilities(env = {}) {
           bootManager: null,
           requiresGraphicalSession: true,
           crashRecoveryByScope: {
-            login: { supported: false, mechanism: 'none', note: 'XDG desktop autostart starts once on graphical login without crash-restart supervision.' },
+            login: { supported: false, mechanism: 'none', noteKey: 'linux_desktop_login', note: 'XDG desktop autostart starts once on graphical login without crash-restart supervision.' },
           },
         },
       },
@@ -185,8 +187,8 @@ export function describePlatformCapabilities(env = {}) {
           bootManager: 'launchd-daemon',
           bootRequiresPrivilege: true,
           crashRecoveryByScope: {
-            login: { supported: true, mechanism: 'launchd-keepalive-nonsuccess', note: 'launchd LaunchAgent supports KeepAlive.SuccessfulExit=false so clean user stop is not restarted.' },
-            boot: { supported: true, mechanism: 'launchd-keepalive-nonsuccess', note: 'launchd LaunchDaemon supports KeepAlive.SuccessfulExit=false.' },
+            login: { supported: true, mechanism: 'launchd-keepalive-nonsuccess', noteKey: 'darwin_web_login', note: 'launchd LaunchAgent supports KeepAlive.SuccessfulExit=false so clean user stop is not restarted.' },
+            boot: { supported: true, mechanism: 'launchd-keepalive-nonsuccess', noteKey: 'darwin_web_boot', note: 'launchd LaunchDaemon supports KeepAlive.SuccessfulExit=false.' },
           },
         },
         desktop: {
@@ -195,7 +197,7 @@ export function describePlatformCapabilities(env = {}) {
           bootManager: null,
           requiresGraphicalSession: true,
           crashRecoveryByScope: {
-            login: { supported: false, mechanism: 'none', note: 'macOS GUI Desktop launchd agent runs on user login without forced restart after user quit.' },
+            login: { supported: false, mechanism: 'none', noteKey: 'darwin_desktop_login', note: 'macOS GUI Desktop launchd agent runs on user login without forced restart after user quit.' },
           },
         },
       },
@@ -392,6 +394,101 @@ function buildRuntimePath(platform, extraDirs = [], dshHome = null) {
   if (process.execPath) dirs.push(dirname(process.execPath))
   if (process.env.PATH) dirs.push(process.env.PATH)
   return [...new Set(dirs.filter(Boolean))].join(sep)
+}
+
+/**
+ * Parse JSON returned by PowerShell `Get-CimInstance Win32_Process | ConvertTo-Json -Compress`.
+ * Exported for deterministic unit testing across platforms.
+ * @param {string} raw
+ * @returns {{ pid: number, executablePath: string, commandLine: string } | null}
+ */
+export function parseWindowsCimProcessJson(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    const item = Array.isArray(parsed) ? parsed[0] : parsed
+    if (!item || typeof item !== 'object') return null
+    const pid = Number(item.pid ?? item.ProcessId)
+    if (!Number.isInteger(pid) || pid <= 0) return null
+    return {
+      pid,
+      executablePath: typeof (item.executablePath ?? item.ExecutablePath) === 'string'
+        ? String(item.executablePath ?? item.ExecutablePath).trim()
+        : '',
+      commandLine: typeof (item.commandLine ?? item.CommandLine) === 'string'
+        ? String(item.commandLine ?? item.CommandLine).trim()
+        : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve an npm `.cmd` bin shim (such as `node_modules\.bin\dsh.cmd`) on Windows directly
+ * to `[nodeExe, jsEntry, ...args]` so spawning detached avoids an intermediate `cmd.exe` wrapper,
+ * records the real `node.exe` PID, and captures stdout/stderr logs cleanly into the log file.
+ *
+ * @param {string} exe
+ * @param {string[]} args
+ * @param {string | null} [dshHome]
+ * @returns {{ command: string, args: string[], shell: boolean, resolvedEntry: string | null }}
+ */
+export function resolveWindowsDirectLaunch(exe, args, dshHome = null) {
+  if (typeof exe !== 'string' || !exe.toLowerCase().endsWith('.cmd')) {
+    return { command: exe, args, shell: false, resolvedEntry: null }
+  }
+  const binDir = dirname(exe)
+  let jsEntry = null
+
+  // 1. Standard npm prefix layout: <prefix>/node_modules/.bin/dsh.cmd -> ../@deepseek-ai/dsh/package.json bin
+  const dshPkgPath = join(binDir, '..', '@deepseek-ai', 'dsh', 'package.json')
+  if (existsSync(dshPkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(dshPkgPath, 'utf8'))
+      const relBin = typeof pkg?.bin === 'string' ? pkg.bin : pkg?.bin?.dsh
+      if (typeof relBin === 'string' && relBin.trim()) {
+        const cand = resolve(dirname(dshPkgPath), relBin.trim())
+        if (existsSync(cand)) jsEntry = cand
+      }
+    } catch {}
+  }
+
+  // 2. Fallback: parse npm's generated .cmd shim (`"%dp0%\..\...\*.js"`).
+  if (!jsEntry && existsSync(exe)) {
+    try {
+      const text = readFileSync(exe, 'utf8')
+      const match = /"%dp0%[\\/]([^"\r\n]+\.(?:mjs|cjs|js))"/iu.exec(text)
+      if (match?.[1]) {
+        const cand = resolve(binDir, match[1].replace(/\\/gu, '/'))
+        if (existsSync(cand)) jsEntry = cand
+      }
+    } catch {}
+  }
+
+  if (!jsEntry) {
+    return { command: exe, args, shell: true, resolvedEntry: null }
+  }
+
+  const resolvedHome = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
+  const managedNode = join(resolvedHome, 'xiaoxing', 'runtime', 'node', 'node.exe')
+  let nodeExe = 'node.exe'
+  if (typeof process.env.XIAOXING_NODE === 'string' && process.env.XIAOXING_NODE.trim() && existsSync(process.env.XIAOXING_NODE.trim())) {
+    nodeExe = process.env.XIAOXING_NODE.trim()
+  } else if (existsSync(managedNode)) {
+    nodeExe = managedNode
+  } else if (process.execPath && /^node(?:\.exe)?$/iu.test(basename(process.execPath))) {
+    nodeExe = process.execPath
+  }
+
+  return {
+    command: nodeExe,
+    args: [jsEntry, ...args],
+    shell: false,
+    resolvedEntry: jsEntry,
+  }
 }
 
 /**
@@ -703,6 +800,39 @@ export function createPlatformAdapter(overrides = {}) {
         } catch {}
       }
 
+      if (platform === 'win32') {
+        const psScript = [
+          "$ErrorActionPreference = 'SilentlyContinue'",
+          "$ProgressPreference = 'SilentlyContinue'",
+          `$c = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'`,
+          'if ($c) { [pscustomobject]@{ pid = [int]$c.ProcessId; executablePath = [string]$c.ExecutablePath; commandLine = [string]$c.CommandLine } | ConvertTo-Json -Compress }',
+          `else { $p = Get-Process -Id ${pid}; if ($p) { [pscustomobject]@{ pid = [int]$p.Id; executablePath = [string]$p.Path; commandLine = [string]$p.ProcessName } | ConvertTo-Json -Compress } }`,
+        ].join('; ')
+        const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
+        for (const shellBin of ['powershell.exe', 'pwsh']) {
+          try {
+            const res = spawnSync(shellBin, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+              encoding: 'utf8',
+              timeout: 5000,
+              windowsHide: true,
+            })
+            if (res.error) continue
+            if (res.status === 0) {
+              const parsed = parseWindowsCimProcessJson(res.stdout ?? '')
+              if (parsed) {
+                return {
+                  pid,
+                  alive: true,
+                  commandLine: parsed.commandLine,
+                  executablePath: parsed.executablePath,
+                }
+              }
+              return { pid, alive: isPidAlive(pid), commandLine: '', executablePath: '' }
+            }
+          } catch {}
+        }
+      }
+
       return { pid, alive: true, commandLine: '', executablePath: '' }
     },
 
@@ -761,11 +891,14 @@ export function createPlatformAdapter(overrides = {}) {
       }
       try {
         const envPath = buildRuntimePath(platform, [dirname(exe)], profile.dshHome)
-        const child = spawn(exe, args, {
+        const launchSpec = platform === 'win32'
+          ? resolveWindowsDirectLaunch(exe, args, profile.dshHome)
+          : { command: exe, args, shell: false, resolvedEntry: null }
+        const child = spawn(launchSpec.command, launchSpec.args, {
           detached: true,
           stdio: ['ignore', outFd, outFd],
           windowsHide: true,
-          shell: platform === 'win32' && exe.toLowerCase().endsWith('.cmd'),
+          shell: launchSpec.shell,
           env: {
             ...process.env,
             PATH: envPath,
@@ -794,7 +927,7 @@ export function createPlatformAdapter(overrides = {}) {
           ok: true,
           pid,
           logFile,
-          command: [exe, ...args],
+          command: [launchSpec.command, ...launchSpec.args],
           commandHint: `--profile ${profile.name}`,
         }
       } finally {
@@ -806,6 +939,8 @@ export function createPlatformAdapter(overrides = {}) {
 
     /**
      * Gracefully stop a verified owned process (`SIGTERM` -> wait up to 5s -> bounded `SIGKILL`).
+     * On Windows, uses `taskkill /PID <pid> /T` (then `/F`) to terminate the verified process tree cleanly
+     * so child `node.exe` workers never stay orphaned on the listener port.
      */
     async stopInstance(instance, probeResult, { dryRun = false } = {}) {
       if (dryRun) {
@@ -814,6 +949,36 @@ export function createPlatformAdapter(overrides = {}) {
       const pid = probeResult?.status?.verifiedPid ?? null
       if (!pid || !isPidAlive(pid)) {
         return { ok: true, alreadyStopped: true, stoppedPid: null }
+      }
+      if (platform === 'win32') {
+        let taskkillOk = false
+        try {
+          const graceful = spawnSync('taskkill', ['/PID', String(pid), '/T'], { timeout: 5000, windowsHide: true })
+          if (!graceful.error) taskkillOk = true
+        } catch {}
+        if (!taskkillOk) {
+          try {
+            process.kill(pid, 'SIGTERM')
+          } catch (error) {
+            if (error?.code === 'ESRCH') return { ok: true, alreadyStopped: true, stoppedPid: pid }
+            return { ok: false, code: 'STOP_FAILED', message: `Failed to signal PID ${pid}: ${error.message}` }
+          }
+        }
+        const deadline = Date.now() + 3500
+        while (Date.now() < deadline) {
+          if (!isPidAlive(pid)) return { ok: true, stoppedPid: pid, signal: taskkillOk ? 'TASKKILL_T' : 'SIGTERM' }
+          await delay(100)
+        }
+        try {
+          const forced = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 5000, windowsHide: true })
+          if (forced.error) process.kill(pid, 'SIGKILL')
+        } catch (error) {
+          if (error?.code !== 'ESRCH') {
+            try { process.kill(pid, 'SIGKILL') } catch {}
+          }
+        }
+        await delay(200)
+        return { ok: !isPidAlive(pid), stoppedPid: pid, signal: 'TASKKILL_TF' }
       }
       try {
         process.kill(pid, 'SIGTERM')

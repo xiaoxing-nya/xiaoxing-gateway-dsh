@@ -12,9 +12,9 @@ import { join } from 'node:path'
 
 import { isProtectedUserDataPath, snapshotScopedFiles } from '../deploy/core/fs-atomic.mjs'
 import { GatewayManager } from '../deploy/core/manager.mjs'
-import { createPlatformAdapter, renderAutostartDefinition } from '../deploy/core/platform.mjs'
+import { createPlatformAdapter, parseWindowsCimProcessJson, renderAutostartDefinition, resolveWindowsDirectLaunch } from '../deploy/core/platform.mjs'
 import { evaluateInstanceStatus, verifyProcessOwnership } from '../deploy/core/process-probe.mjs'
-import { checkDshCompatibility, parseDesktopFeedYaml, verifyArtifactChecksum } from '../deploy/core/release.mjs'
+import { checkDshCompatibility, checkNodeCompatibility, parseDesktopFeedYaml, verifyArtifactChecksum } from '../deploy/core/release.mjs'
 import { executeOneShotTask } from '../deploy/core/runner.mjs'
 import { detectInterruptedTransactions, recoverInterruptedTransaction, runTransaction } from '../deploy/core/transactions.mjs'
 
@@ -84,8 +84,21 @@ test('SemVer engines.dsh compatibility and SHA-256 artifact checksum verificatio
   assert.equal(checkDshCompatibility('0.3.0', '^0.3.0-rc.4').compatible, true)
   assert.equal(checkDshCompatibility('0.3.5', '^0.3.0-rc.4').compatible, true)
   assert.equal(checkDshCompatibility('0.4.0', '^0.3.0-rc.4').compatible, false)
+  assert.equal(checkDshCompatibility('0.4.0-rc.1', '^0.3.0-rc.4').compatible, false)
   assert.equal(checkDshCompatibility('0.2.2-rc.5', '^0.3.0-rc.4').compatible, false)
   assert.equal(checkDshCompatibility('0.3.0-rc.4', 'workspace:*').compatible, false)
+
+  // Exact Node.js engine gate (^24.22.3 || >=26.13.1)
+  assert.equal(checkNodeCompatibility('22.24.0').compatible, false)
+  assert.equal(checkNodeCompatibility('24.22.1').compatible, false)
+  assert.equal(checkNodeCompatibility('24.22.2').compatible, false)
+  assert.equal(checkNodeCompatibility('24.22.3').compatible, true)
+  assert.equal(checkNodeCompatibility('v24.24.0').compatible, true)
+  assert.equal(checkNodeCompatibility('25.0.0').compatible, false)
+  assert.equal(checkNodeCompatibility('25.0.0-alpha.1').compatible, false)
+  assert.equal(checkNodeCompatibility('26.13.0').compatible, false)
+  assert.equal(checkNodeCompatibility('26.13.1').compatible, true)
+  assert.equal(checkNodeCompatibility('27.0.0').compatible, true)
 
   const dir = await mkdtemp(join(tmpdir(), 'xxgw-art-'))
   try {
@@ -537,6 +550,123 @@ test('Desktop stable.yml YAML parser, SHA-512 base64 checksum, real DSH upgrade 
     const unsupportedDesktop = await mgr.bootstrapSetup({ mode: 'desktop', dshHome, dryRun: true })
     assert.equal(unsupportedDesktop.ok, false)
     assert.equal(unsupportedDesktop.code, 'UNSUPPORTED_PLATFORM')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Windows CIM parser, direct .cmd launch resolution, lastHealthyAt persistence, baseline snapshots, and Node doctor checks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xxgw-field-fixes-'))
+  try {
+    // 1. Parse Windows CIM Win32_Process JSON cleanly
+    const cim = parseWindowsCimProcessJson('{"pid":2400,"executablePath":"C:\\\\Users\\\\demo\\\\.dsh\\\\xiaoxing\\\\runtime\\\\node\\\\node.exe","commandLine":"\\"C:\\\\Users\\\\demo\\\\.dsh\\\\xiaoxing\\\\runtime\\\\node\\\\node.exe\\" \\"C:\\\\Users\\\\demo\\\\.dsh\\\\xiaoxing\\\\dsh-web\\\\node_modules\\\\@deepseek-ai\\\\dsh\\\\lib\\\\bin.js\\" --profile web --port 3480"}')
+    assert.equal(cim.pid, 2400)
+    assert.match(cim.executablePath, /node\.exe$/i)
+    assert.match(cim.commandLine, /--profile web/)
+    assert.equal(parseWindowsCimProcessJson(''), null)
+
+    // 2. Ownership check matches Windows backslash paths and direct Node invocation of @deepseek-ai/dsh
+    const winOwned = verifyProcessOwnership(
+      { pid: 2400, executablePath: cim.executablePath, commandLine: cim.commandLine },
+      {
+        instance: { id: 'web-main', mode: 'web', runtimeMeta: { lastCommandHint: '--profile web' } },
+        installation: {
+          installDir: 'C:\\Users\\demo\\.dsh\\xiaoxing\\dsh-web',
+          executablePath: 'C:\\Users\\demo\\.dsh\\xiaoxing\\dsh-web\\node_modules\\.bin\\dsh.cmd',
+        },
+        profile: { name: 'web' },
+      },
+    )
+    assert.equal(winOwned.owned, true)
+
+    // 3. Direct Windows launch resolves node_modules/.bin/dsh.cmd -> [nodeExe, jsEntry, ...args] with shell: false
+    const fakePrefix = join(dir, 'dsh-web')
+    const fakeBinDir = join(fakePrefix, 'node_modules', '.bin')
+    const fakeDshDir = join(fakePrefix, 'node_modules', '@deepseek-ai', 'dsh', 'lib')
+    await mkdir(fakeBinDir, { recursive: true })
+    await mkdir(fakeDshDir, { recursive: true })
+    const fakeDshCmd = join(fakeBinDir, 'dsh.cmd')
+    const fakeJsEntry = join(fakeDshDir, 'bin.js')
+    await writeFile(fakeDshCmd, '@echo off\r\nnode "%dp0%\\..\\@deepseek-ai\\dsh\\lib\\bin.js" %*\r\n')
+    await writeFile(fakeJsEntry, 'console.log("fake dsh")\n')
+    await writeFile(join(fakePrefix, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.4', bin: { dsh: './lib/bin.js' } }))
+
+    const resolved = resolveWindowsDirectLaunch(fakeDshCmd, ['--profile', 'web', '--port', '3480'], join(dir, 'empty-home'))
+    assert.equal(resolved.shell, false)
+    assert.equal(resolved.resolvedEntry, fakeJsEntry)
+    assert.equal(resolved.args[0], fakeJsEntry)
+    assert.deepEqual(resolved.args.slice(1), ['--profile', 'web', '--port', '3480'])
+
+    // 4. startInstance + getStatus persists lastHealthyAt and populates reasonCode
+    const stateDir = join(dir, 'state')
+    const dshHome = join(dir, 'dsh-home')
+    const fakePlatform = createFakePlatform({ platform: 'linux', arch: 'x64' })
+    const mgr = new GatewayManager({
+      stateDir,
+      platformAdapter: fakePlatform,
+      httpProbe: async () => ({ reachable: true, statusCode: 401, latencyMs: 5 }),
+    })
+    await mgr.init()
+    await mgr.registerInstance({
+      id: 'web-live',
+      mode: 'web',
+      profileName: 'web',
+      dshHome,
+      installDir: join(dir, 'dsh-bin'),
+      executablePath: join(dir, 'dsh-bin', 'dsh'),
+      version: '0.3.0-rc.4',
+      port: 3480,
+    })
+    const started = await mgr.startInstance('web-live', { dryRun: false })
+    assert.equal(started.ok, true)
+    assert.equal(started.status.healthState, 'healthy')
+    assert.equal(started.status.reasonCode, 'web_healthy')
+    assert.ok(started.lastHealthyAt, 'lastHealthyAt must be populated after healthy verification')
+    const regAfter = await mgr.store.readRegistry()
+    assert.ok(regAfter.instances['web-live'].runtimeMeta.lastHealthyAt, 'lastHealthyAt must be persisted to registry')
+
+    // 5. bootstrapSetup skips empty 0-file pre-install snapshot and creates a non-empty baseline snapshot after plugin install
+    const dshHome2 = join(dir, 'dsh-home-2')
+    const stateDir2 = join(dir, 'state-2')
+    const setupPlatform = createPlatformAdapter({
+      platform: 'linux',
+      arch: 'x64',
+      async checkExecutableExists() { return true },
+      async installDshWeb({ installDir }) {
+        const exe = join(installDir, 'node_modules', '.bin', 'dsh')
+        return { ok: true, installDir, executablePath: exe, cliPath: exe, version: '0.3.0-rc.4' }
+      },
+      async runDshPluginCli(_instl, prof) {
+        await mkdir(prof.profileDir, { recursive: true })
+        await writeFile(join(prof.profileDir, 'package.json'), '{"name":"web","dependencies":{"@xiaoxing/gateway":"0.1.0"}}\n')
+        return { ok: true, exitCode: 0 }
+      },
+    })
+    const mgr2 = new GatewayManager({ stateDir: stateDir2, platformAdapter: setupPlatform })
+    const setupRes = await mgr2.bootstrapSetup({ mode: 'web', dshHome: dshHome2, gatewaySpec: '/tmp/gw.tgz' })
+    assert.equal(setupRes.ok, true)
+    const snaps = (await mgr2.listBackups()).snapshots
+    assert.equal(snaps.length, 1, 'should not create an empty 0-file pre-install snapshot')
+    assert.ok(snaps[0].copiedFiles.includes('package.json'), 'post-setup baseline snapshot must include real profile package.json')
+
+    // 6. Diagnostics flags incompatible Node.js (e.g. 24.22.1) and returns expanded checks[]
+    const { runDiagnostics } = await import('../deploy/core/diagnostics.mjs')
+    const target2 = await mgr2.resolveTargetInstance('web-main')
+    const diagBadNode = await runDiagnostics({
+      store: mgr2.store,
+      platform: setupPlatform,
+      instance: target2.instance,
+      installation: target2.installation,
+      profile: target2.profile,
+      allInstances: target2.allInstances,
+      nodeVersion: '24.22.1',
+      mode: 'full',
+      caller: 'cli',
+    })
+    assert.ok(diagBadNode.findings.some(f => f.id === 'DIAG_NODE_VERSION_INCOMPATIBLE'))
+    assert.ok(Array.isArray(diagBadNode.checks) && diagBadNode.checks.length >= 6)
+    assert.equal(diagBadNode.checks.find(c => c.id === 'CHECK_NODE_RUNTIME').status, 'warn')
+    assert.equal(diagBadNode.checks.find(c => c.id === 'CHECK_SNAPSHOTS').status, 'pass')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

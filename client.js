@@ -70,6 +70,44 @@ window.__ModuleLoader__.load({
       'status.desired': 'Desired',
       'status.process': 'Process',
       'status.health': 'Health',
+      'status.value.running': 'Running',
+      'status.value.stopped': 'Stopped',
+      'status.value.service_active': 'Service active',
+      'status.value.service_failed': 'Service failed',
+      'status.value.starting': 'Starting',
+      'status.value.healthy': 'Healthy',
+      'status.value.degraded': 'Degraded',
+      'status.value.unresponsive': 'Unresponsive',
+      'status.value.maintenance': 'Maintenance',
+      'status.value.start_failed': 'Start failed',
+      'status.value.unknown': 'Unknown',
+      'status.reason.maintenance': 'An active gateway maintenance transaction or one-shot task is running for this instance.',
+      'status.reason.current_host_healthy': 'Current Host process is running and responding.',
+      'status.reason.current_host_degraded': 'Current Host process is responding, but one or more components reported degraded diagnostics.',
+      'status.reason.service_failed': 'OS service manager reports the managed service failed to start or crashed.',
+      'status.reason.web_healthy': 'Process verified and Web endpoint responded (HTTP {statusCode}).',
+      'status.reason.web_degraded': 'Endpoint reachable (HTTP {statusCode}), with degraded diagnostics.',
+      'status.reason.web_starting': 'Process is running and within startup grace window; endpoint not yet ready.',
+      'status.reason.web_unresponsive': 'Process is running but Web endpoint did not respond ({error}).',
+      'status.reason.desktop_healthy': 'Desktop process ownership verified.',
+      'status.reason.process_running_no_probe': 'Process is running, but no HTTP health endpoint could be probed.',
+      'status.reason.stopped_by_user': 'Stopped by user request at {timestamp}.',
+      'status.reason.stopped_desired': 'Instance is stopped as desired.',
+      'status.reason.start_failed': 'Desired state is running, but no verified process or active service is running.',
+      'status.reason.unverified': 'Process ownership or service state could not be verified.',
+      'mode.web': 'Web',
+      'mode.desktop': 'Desktop',
+      'autostart.manager.windows-task-scheduler': 'Windows Task Scheduler',
+      'autostart.manager.windows-service': 'Windows Service',
+      'autostart.manager.systemd-user': 'systemd user unit',
+      'autostart.manager.systemd-system': 'systemd system service',
+      'autostart.manager.launchd-agent': 'launchd LaunchAgent',
+      'autostart.manager.launchd-daemon': 'launchd LaunchDaemon',
+      'autostart.manager.xdg-autostart': 'XDG Autostart',
+      'task.status.queued': 'Queued',
+      'task.status.running': 'Running',
+      'task.status.succeeded': 'Succeeded',
+      'task.status.failed': 'Failed',
       'overview.instance': 'Current instance',
       'overview.mode': 'Mode',
       'overview.profile': 'Profile',
@@ -79,12 +117,17 @@ window.__ModuleLoader__.load({
       'overview.autostartEnabled': 'Enabled',
       'overview.autostartDisabled': 'Disabled',
       'overview.commandsSummary': 'Managed commands',
+      'overview.commandsValue': '{active} / {total} ({conflicts} conflict(s))',
       'overview.pluginsSummary': 'Xiaoxing plugins',
       'overview.actions': 'Instance controls',
       'overview.restart': 'Restart instance',
       'overview.stop': 'Stop instance',
       'overview.confirmAction': 'Confirm disruption and dispatch task',
       'overview.managerAbsent': 'Standalone manager not configured for this instance',
+      'overview.unavailable.manager_not_initialized': 'Standalone manager is not initialized for this host. Run xiaoxing init and instance adopt via the standalone CLI to enable OS-managed restart, stop, autostart, and external self-update.',
+      'overview.unavailable.registry_unreadable': 'Standalone manager registry is unreadable. Run xiaoxing doctor check via the standalone CLI.',
+      'overview.unavailable.instance_not_registered': 'Standalone manager exists, but this running instance is not registered yet. Adopt it via the standalone CLI to enable controlled system actions.',
+      'overview.taskDispatched': 'Task {taskId} dispatched ({action}).',
       'overview.tasks': 'One-shot external tasks',
       'overview.refreshTasks': 'Refresh task status',
       'overview.events': 'Recent events',
@@ -104,10 +147,22 @@ window.__ModuleLoader__.load({
       'plugins.rollbackPlaceholder': 'Target version or .tgz path',
       'plugins.compatible': 'Compatible',
       'plugins.incompatible': 'Incompatible',
+      'plugins.enginesRange': 'engines.dsh: {range}',
+      'plugins.state.running': 'Running',
+      'plugins.state.disabled': 'Disabled',
+      'plugins.state.failed': 'Failed',
+      'plugins.state.not-installed': 'Not installed',
+      'plugins.state.restart-required': 'Restart required',
+      'plugins.installed': 'Installed {spec}.',
+      'plugins.updated': '{name} updated.',
+      'plugins.rolledBack': '{name} rolled back.',
+      'plugins.uninstalled': '{name} uninstalled.',
+      'plugins.selfUpdateDispatched': 'Gateway self-update handed off to external task {taskId}.',
       'plugins.empty': 'No @xiaoxing/* bundles found in this profile.',
       'commands.title': 'Gateway-managed slash commands',
       'commands.filterPlugin': 'Source plugin',
       'commands.filterStatus': 'Status',
+      'commands.search': 'Search',
       'commands.allPlugins': 'All plugins',
       'commands.statusAll': 'All',
       'commands.statusActive': 'Active',
@@ -125,6 +180,15 @@ window.__ModuleLoader__.load({
       'commands.enabled': 'Enabled',
       'commands.conflicts': 'Conflicts',
       'commands.shadows': 'Agent-scoped shadows',
+      'commands.regState.active': 'Active',
+      'commands.regState.partially_active': 'Partially active',
+      'commands.regState.disabled': 'Disabled',
+      'commands.regState.conflict': 'Conflict',
+      'commands.regState.native_unavailable': 'Native unavailable',
+      'commands.regState.pending': 'Pending',
+      'commands.saved': 'Saved {commandKey}.',
+      'commands.resetDone': 'Reset {commandKey} to defaults.',
+      'commands.pruned': 'Pruned orphan override {commandKey}.',
       'commands.empty': 'No managed commands match the current filter.',
       'diag.title': 'On-demand diagnostics & safe repair',
       'diag.quickCheck': 'Quick check',
@@ -133,10 +197,60 @@ window.__ModuleLoader__.load({
       'diag.createBackup': 'Create scoped backup',
       'diag.healthy': 'No errors detected',
       'diag.issuesFound': 'Attention needed',
+      'diag.checksTitle': 'Checks performed ({mode})',
+      'diag.checksSummary': '{passed} / {total} passed',
+      'diag.mode.quick': 'Quick check',
+      'diag.mode.full': 'Full check',
+      'diag.checkStatus.pass': 'Pass',
+      'diag.checkStatus.warn': 'Warning',
+      'diag.checkStatus.fail': 'Failed',
+      'diag.checkStatus.info': 'Info',
+      'diag.checkTitle.CHECK_NODE_RUNTIME': 'Node.js runtime version',
+      'diag.checkTitle.CHECK_HOST_EXECUTABLE': 'DSH host executable',
+      'diag.checkTitle.CHECK_PROFILE_DIR': 'DSH profile directory',
+      'diag.checkTitle.CHECK_INSTANCE_HEALTH': 'Instance process & health',
+      'diag.checkTitle.CHECK_SUITE_PLUGINS': 'Installed plugins & engines.dsh',
+      'diag.checkTitle.CHECK_COMMAND_CONFIG': 'Managed commands & conflicts',
+      'diag.checkTitle.CHECK_TRANSACTIONS': 'Update transaction journal',
+      'diag.checkTitle.CHECK_AUTOSTART': 'OS autostart registration',
+      'diag.checkTitle.CHECK_MULTI_INSTANCE': 'Profile & port isolation',
+      'diag.checkTitle.CHECK_COMMAND_SHADOWS_ORPHANS': 'Agent shadows & preserved overrides',
+      'diag.checkTitle.CHECK_SNAPSHOTS': 'Scoped configuration snapshots',
+      'diag.checkDetail.CHECK_NODE_RUNTIME.pass': 'Node.js v{version} satisfies {requiredRange}.',
+      'diag.checkDetail.CHECK_NODE_RUNTIME.bad': 'Node.js v{version} does not satisfy {requiredRange}.',
+      'diag.checkDetail.CHECK_HOST_EXECUTABLE.pass': 'Verified {kind} binary (DSH {version}).',
+      'diag.checkDetail.CHECK_HOST_EXECUTABLE.fail': 'Configured DSH binary was not found on disk.',
+      'diag.checkDetail.CHECK_HOST_EXECUTABLE.info': 'Running inside current Host (DSH {version}).',
+      'diag.checkDetail.CHECK_PROFILE_DIR.pass': 'Profile "{profile}" directory exists.',
+      'diag.checkDetail.CHECK_PROFILE_DIR.warn': 'Profile "{profile}" directory does not exist yet.',
+      'diag.checkDetail.CHECK_INSTANCE_HEALTH': 'Desired: {desired}, Process: {process}, Health: {health}',
+      'diag.checkDetail.CHECK_SUITE_PLUGINS.pass': '{total} plugin(s) inspected against DSH {runtimeVersion}; all compatible.',
+      'diag.checkDetail.CHECK_SUITE_PLUGINS.fail': '{total} inspected: {errors} load error(s), {incompatible} incompatible.',
+      'diag.checkDetail.CHECK_COMMAND_CONFIG.pass': 'Native commands active with 0 conflicts.',
+      'diag.checkDetail.CHECK_COMMAND_CONFIG.warn': '{conflicts} command conflict(s) or native commands service unavailable.',
+      'diag.checkDetail.CHECK_COMMAND_CONFIG.fail': 'Command configuration JSON is corrupted or unreadable.',
+      'diag.checkDetail.CHECK_TRANSACTIONS.pass': 'No interrupted update transactions found.',
+      'diag.checkDetail.CHECK_TRANSACTIONS.fail': '{interrupted} interrupted transaction(s) require recovery.',
+      'diag.checkDetail.CHECK_AUTOSTART.enabled': 'Configured ({manager}).',
+      'diag.checkDetail.CHECK_AUTOSTART.disabled': 'Disabled (manual launch).',
+      'diag.checkDetail.CHECK_MULTI_INSTANCE.pass': 'No profile or listener port conflicts ({instanceCount} instance(s)).',
+      'diag.checkDetail.CHECK_MULTI_INSTANCE.warn': '{conflicts} profile or listener port conflict(s) detected.',
+      'diag.checkDetail.CHECK_COMMAND_SHADOWS_ORPHANS': '{shadows} agent shadow(s), {orphans} preserved orphan override(s).',
+      'diag.checkDetail.CHECK_SNAPSHOTS.pass': '{usable} restorable snapshot(s) available (user data excluded).',
+      'diag.checkDetail.CHECK_SNAPSHOTS.info': 'No restorable configuration snapshots created yet.',
+      'diag.severity.error': 'Error',
+      'diag.severity.warning': 'Warning',
+      'diag.severity.info': 'Info',
       'diag.cliOnly': 'CLI-only (use deploy script)',
       'diag.previewRepair': 'Preview repair',
       'diag.applyRepair': 'Confirm & repair',
+      'diag.repairPreview': 'Repair preview: {actionId}',
+      'diag.repairApplied': 'Repair applied.',
       'diag.backups': 'Scoped configuration backups (user data excluded)',
+      'diag.fileCount': '{count} file(s)',
+      'diag.backupCreated': 'Created backup {snapshotId}.',
+      'diag.restoreConfirmText': 'Restore {snapshotId}: {files}',
+      'diag.restoredSnapshot': 'Restored snapshot {snapshotId}.',
       'diag.restorePreview': 'Preview restore',
       'diag.restoreApply': 'Confirm restore',
       'diag.noBackups': 'No scoped backups yet.',
@@ -150,6 +264,17 @@ window.__ModuleLoader__.load({
       'settings.crashRecovery': 'OS crash recovery',
       'settings.recoveryNone': 'None',
       'settings.recoveryOs': 'OS service manager restart on failure',
+      'settings.recoveryNote.win32_web_login': 'Windows Task Scheduler logon tasks launch at sign-in without continuous crash-restart supervision.',
+      'settings.recoveryNote.win32_web_boot': 'Windows Service Control Manager supports native failure restart actions (sc failure).',
+      'settings.recoveryNote.win32_desktop_login': 'Desktop relies on interactive user graphical session; Windows does not auto-restart GUI apps.',
+      'settings.recoveryNote.linux_web_login_systemd': 'systemd --user unit uses Restart=on-failure (user stop via systemctl stop is not treated as failure).',
+      'settings.recoveryNote.linux_web_login_offline': 'systemd is offline in this environment (for example, inside a container without PID 1 systemd); unit files can be previewed, but live supervision is unavailable.',
+      'settings.recoveryNote.linux_web_boot_systemd': 'systemd system unit uses Restart=on-failure (user stop via systemctl stop is not treated as failure).',
+      'settings.recoveryNote.linux_web_boot_offline': 'systemd is offline in this environment (container without PID 1 systemd); live boot-service activation is unavailable.',
+      'settings.recoveryNote.linux_desktop_login': 'XDG desktop autostart starts once on graphical login without crash-restart supervision.',
+      'settings.recoveryNote.darwin_web_login': 'launchd LaunchAgent supports KeepAlive.SuccessfulExit=false so clean user stop is not restarted.',
+      'settings.recoveryNote.darwin_web_boot': 'launchd LaunchDaemon supports KeepAlive.SuccessfulExit=false.',
+      'settings.recoveryNote.darwin_desktop_login': 'macOS GUI Desktop launchd agent runs on user login without forced restart after user quit.',
       'settings.backupLogTitle': 'Backups & redacted logs',
       'settings.backupRetention': 'Backup retention count',
       'settings.logRetention': 'Audit log line limit',
@@ -183,6 +308,44 @@ window.__ModuleLoader__.load({
       'status.desired': '期望状态',
       'status.process': '进程/服务',
       'status.health': '健康状态',
+      'status.value.running': '运行中',
+      'status.value.stopped': '已停止',
+      'status.value.service_active': '服务活跃',
+      'status.value.service_failed': '服务异常',
+      'status.value.starting': '启动中',
+      'status.value.healthy': '健康',
+      'status.value.degraded': '降级',
+      'status.value.unresponsive': '无响应',
+      'status.value.maintenance': '维护中',
+      'status.value.start_failed': '启动失败',
+      'status.value.unknown': '未知',
+      'status.reason.maintenance': '当前实例正在执行维护事务或一次性外部任务。',
+      'status.reason.current_host_healthy': '当前宿主进程运行正常并可响应。',
+      'status.reason.current_host_degraded': '当前宿主进程可响应，但存在降级诊断项。',
+      'status.reason.service_failed': '系统服务管理器报告受管服务启动失败或异常退出。',
+      'status.reason.web_healthy': '进程已核验，Web 端点正常响应（HTTP {statusCode}）。',
+      'status.reason.web_degraded': 'Web 端点可达（HTTP {statusCode}），但存在降级诊断项。',
+      'status.reason.web_starting': '进程已启动，处于启动缓冲窗口内，Web 端点尚未就绪。',
+      'status.reason.web_unresponsive': '进程运行中，但 Web 端点未响应（{error}）。',
+      'status.reason.desktop_healthy': '桌面端进程归属已核验。',
+      'status.reason.process_running_no_probe': '进程运行中，但无法探测 HTTP 健康端点。',
+      'status.reason.stopped_by_user': '已按用户请求于 {timestamp} 停止。',
+      'status.reason.stopped_desired': '实例按预期处于停止状态。',
+      'status.reason.start_failed': '期望状态为运行中，但未检测到已核验的进程或活跃服务。',
+      'status.reason.unverified': '无法核验进程归属或服务状态。',
+      'mode.web': 'Web',
+      'mode.desktop': '桌面端',
+      'autostart.manager.windows-task-scheduler': 'Windows 任务计划程序',
+      'autostart.manager.windows-service': 'Windows 服务',
+      'autostart.manager.systemd-user': 'systemd 用户服务',
+      'autostart.manager.systemd-system': 'systemd 系统服务',
+      'autostart.manager.launchd-agent': 'launchd 用户代理',
+      'autostart.manager.launchd-daemon': 'launchd 系统守护',
+      'autostart.manager.xdg-autostart': 'XDG 桌面自启',
+      'task.status.queued': '排队中',
+      'task.status.running': '执行中',
+      'task.status.succeeded': '已完成',
+      'task.status.failed': '失败',
       'overview.instance': '当前实例',
       'overview.mode': '部署形态',
       'overview.profile': 'Profile',
@@ -192,12 +355,17 @@ window.__ModuleLoader__.load({
       'overview.autostartEnabled': '已启用',
       'overview.autostartDisabled': '未启用',
       'overview.commandsSummary': '托管命令',
+      'overview.commandsValue': '{active} / {total}（{conflicts} 个冲突）',
       'overview.pluginsSummary': '小星插件',
       'overview.actions': '当前实例操作',
       'overview.restart': '重启当前实例',
       'overview.stop': '停止当前实例',
       'overview.confirmAction': '确认中断影响并交由外部任务执行',
       'overview.managerAbsent': '当前实例尚未接入独立管理器（保留命令与只读诊断）',
+      'overview.unavailable.manager_not_initialized': '本机尚未初始化独立管理器。请通过独立 CLI 运行 xiaoxing init 与 instance adopt，以启用系统级重启、停止、自启动与外部自更新。',
+      'overview.unavailable.registry_unreadable': '独立管理器注册表无法读取，请通过独立 CLI 运行 xiaoxing doctor check 检查。',
+      'overview.unavailable.instance_not_registered': '独立管理器已存在，但当前运行实例尚未登记。请通过独立 CLI 接管该实例以启用受控系统操作。',
+      'overview.taskDispatched': '已派发一次性任务 {taskId}（{action}）。',
       'overview.tasks': '一次性外部任务',
       'overview.refreshTasks': '查询任务状态',
       'overview.events': '最近事件',
@@ -217,10 +385,22 @@ window.__ModuleLoader__.load({
       'plugins.rollbackPlaceholder': '目标版本号或本地 .tgz 路径',
       'plugins.compatible': '版本兼容',
       'plugins.incompatible': '版本不兼容',
+      'plugins.enginesRange': '兼容声明：{range}',
+      'plugins.state.running': '运行中',
+      'plugins.state.disabled': '已禁用',
+      'plugins.state.failed': '加载失败',
+      'plugins.state.not-installed': '未安装',
+      'plugins.state.restart-required': '需重启生效',
+      'plugins.installed': '已安装 {spec}。',
+      'plugins.updated': '已更新 {name}。',
+      'plugins.rolledBack': '已回退 {name}。',
+      'plugins.uninstalled': '已卸载 {name}。',
+      'plugins.selfUpdateDispatched': '网关自更新已交由外部任务 {taskId} 执行。',
       'plugins.empty': '当前 Profile 尚未安装 @xiaoxing/* 插件。',
       'commands.title': '网关托管命令',
       'commands.filterPlugin': '来源插件',
       'commands.filterStatus': '状态筛选',
+      'commands.search': '搜索',
       'commands.allPlugins': '全部来源',
       'commands.statusAll': '全部',
       'commands.statusActive': '已生效',
@@ -238,6 +418,15 @@ window.__ModuleLoader__.load({
       'commands.enabled': '启用此命令',
       'commands.conflicts': '命名冲突',
       'commands.shadows': 'Agent 局部遮蔽',
+      'commands.regState.active': '已生效',
+      'commands.regState.partially_active': '部分生效',
+      'commands.regState.disabled': '已禁用',
+      'commands.regState.conflict': '存在冲突',
+      'commands.regState.native_unavailable': '原生服务不可用',
+      'commands.regState.pending': '待注册',
+      'commands.saved': '已保存命令配置 {commandKey}。',
+      'commands.resetDone': '已将 {commandKey} 恢复为默认配置。',
+      'commands.pruned': '已清理遗留配置 {commandKey}。',
       'commands.empty': '没有匹配当前筛选条件的托管命令。',
       'diag.title': '按需诊断与安全修复',
       'diag.quickCheck': '快速检查',
@@ -246,10 +435,60 @@ window.__ModuleLoader__.load({
       'diag.createBackup': '创建配置快照',
       'diag.healthy': '未发现错误',
       'diag.issuesFound': '存在待处理项',
+      'diag.checksTitle': '已执行检查项（{mode}）',
+      'diag.checksSummary': '{passed} / {total} 项通过',
+      'diag.mode.quick': '快速检查',
+      'diag.mode.full': '完整检查',
+      'diag.checkStatus.pass': '通过',
+      'diag.checkStatus.warn': '警告',
+      'diag.checkStatus.fail': '失败',
+      'diag.checkStatus.info': '信息',
+      'diag.checkTitle.CHECK_NODE_RUNTIME': 'Node.js 运行时版本',
+      'diag.checkTitle.CHECK_HOST_EXECUTABLE': 'DSH 宿主可执行文件',
+      'diag.checkTitle.CHECK_PROFILE_DIR': 'DSH Profile 目录',
+      'diag.checkTitle.CHECK_INSTANCE_HEALTH': '实例进程与健康状态',
+      'diag.checkTitle.CHECK_SUITE_PLUGINS': '已装插件与 engines.dsh 兼容性',
+      'diag.checkTitle.CHECK_COMMAND_CONFIG': '托管命令与冲突检查',
+      'diag.checkTitle.CHECK_TRANSACTIONS': '更新事务日志',
+      'diag.checkTitle.CHECK_AUTOSTART': '系统自启动注册',
+      'diag.checkTitle.CHECK_MULTI_INSTANCE': 'Profile 与监听端口隔离',
+      'diag.checkTitle.CHECK_COMMAND_SHADOWS_ORPHANS': 'Agent 局部遮蔽与遗留配置',
+      'diag.checkTitle.CHECK_SNAPSHOTS': '配置快照可用性',
+      'diag.checkDetail.CHECK_NODE_RUNTIME.pass': 'Node.js v{version} 满足要求（{requiredRange}）。',
+      'diag.checkDetail.CHECK_NODE_RUNTIME.bad': 'Node.js v{version} 不满足要求（{requiredRange}）。',
+      'diag.checkDetail.CHECK_HOST_EXECUTABLE.pass': '已核验 {kind} 二进制（DSH {version}）。',
+      'diag.checkDetail.CHECK_HOST_EXECUTABLE.fail': '磁盘上未找到已登记的 DSH 可执行文件。',
+      'diag.checkDetail.CHECK_HOST_EXECUTABLE.info': '当前运行于宿主进程内（DSH {version}）。',
+      'diag.checkDetail.CHECK_PROFILE_DIR.pass': 'Profile「{profile}」目录存在。',
+      'diag.checkDetail.CHECK_PROFILE_DIR.warn': 'Profile「{profile}」目录尚未初始化。',
+      'diag.checkDetail.CHECK_INSTANCE_HEALTH': '期望：{desired}，进程：{process}，健康：{health}',
+      'diag.checkDetail.CHECK_SUITE_PLUGINS.pass': '已核验 {total} 个插件与 DSH {runtimeVersion} 的兼容性，均兼容。',
+      'diag.checkDetail.CHECK_SUITE_PLUGINS.fail': '共检查 {total} 个插件：{errors} 个加载失败，{incompatible} 个版本不兼容。',
+      'diag.checkDetail.CHECK_COMMAND_CONFIG.pass': '原生命令服务正常，0 个冲突。',
+      'diag.checkDetail.CHECK_COMMAND_CONFIG.warn': '存在 {conflicts} 个命令冲突，或原生命令服务未启用。',
+      'diag.checkDetail.CHECK_COMMAND_CONFIG.fail': '命令配置文件 JSON 已损坏或不可读。',
+      'diag.checkDetail.CHECK_TRANSACTIONS.pass': '无异常中断的更新事务。',
+      'diag.checkDetail.CHECK_TRANSACTIONS.fail': '发现 {interrupted} 个异常中断的事务，待恢复。',
+      'diag.checkDetail.CHECK_AUTOSTART.enabled': '已配置（{manager}）。',
+      'diag.checkDetail.CHECK_AUTOSTART.disabled': '未启用（手动启动）。',
+      'diag.checkDetail.CHECK_MULTI_INSTANCE.pass': '无 Profile 或监听端口冲突（共 {instanceCount} 个实例）。',
+      'diag.checkDetail.CHECK_MULTI_INSTANCE.warn': '检测到 {conflicts} 处 Profile 或端口冲突。',
+      'diag.checkDetail.CHECK_COMMAND_SHADOWS_ORPHANS': '{shadows} 处 Agent 局部遮蔽，{orphans} 条保留的遗留配置。',
+      'diag.checkDetail.CHECK_SNAPSHOTS.pass': '已有 {usable} 份可恢复的配置快照（不含用户数据）。',
+      'diag.checkDetail.CHECK_SNAPSHOTS.info': '尚未创建可恢复的配置快照。',
+      'diag.severity.error': '错误',
+      'diag.severity.warning': '警告',
+      'diag.severity.info': '信息',
       'diag.cliOnly': '仅限独立脚本',
       'diag.previewRepair': '预览修复',
       'diag.applyRepair': '确认并修复',
+      'diag.repairPreview': '修复预览：{actionId}',
+      'diag.repairApplied': '已执行修复。',
       'diag.backups': '范围明确的配置快照（不含会话、工作区、人格与凭据）',
+      'diag.fileCount': '{count} 个文件',
+      'diag.backupCreated': '已创建快照 {snapshotId}。',
+      'diag.restoreConfirmText': '恢复快照 {snapshotId}：{files}',
+      'diag.restoredSnapshot': '已恢复快照 {snapshotId}。',
       'diag.restorePreview': '预览恢复',
       'diag.restoreApply': '确认恢复',
       'diag.noBackups': '暂无配置快照。',
@@ -263,6 +502,17 @@ window.__ModuleLoader__.load({
       'settings.crashRecovery': '异常退出恢复策略',
       'settings.recoveryNone': '不自动重启',
       'settings.recoveryOs': '复用系统服务管理器异常重启',
+      'settings.recoveryNote.win32_web_login': 'Windows 任务计划程序登录任务仅在登录时拉起，不提供持续崩溃自动拉起监管。',
+      'settings.recoveryNote.win32_web_boot': 'Windows 服务控制管理器支持原生异常重启策略（sc failure）。',
+      'settings.recoveryNote.win32_desktop_login': '桌面端依赖交互式图形登录会话，Windows 不会自动重启 GUI 应用。',
+      'settings.recoveryNote.linux_web_login_systemd': 'systemd --user 单元使用 Restart=on-failure（用户通过 systemctl stop 主动停止不会被误判为故障）。',
+      'settings.recoveryNote.linux_web_login_offline': '当前环境 systemd 未运行（例如无 PID 1 systemd 的容器内）；可预览单元文件，但无法实时启用 systemd 托管。',
+      'settings.recoveryNote.linux_web_boot_systemd': 'systemd 系统服务单元使用 Restart=on-failure（用户主动停止不会触发误拉起）。',
+      'settings.recoveryNote.linux_web_boot_offline': '当前环境 systemd 未运行（容器内无 PID 1 systemd）；无法实时激活开机服务。',
+      'settings.recoveryNote.linux_desktop_login': 'XDG 桌面自启在图形会话登录时启动一次，不提供崩溃自动重启监管。',
+      'settings.recoveryNote.darwin_web_login': 'launchd LaunchAgent 支持 KeepAlive.SuccessfulExit=false，用户主动正常停止时不会自动拉起。',
+      'settings.recoveryNote.darwin_web_boot': 'launchd LaunchDaemon 支持 KeepAlive.SuccessfulExit=false。',
+      'settings.recoveryNote.darwin_desktop_login': 'macOS 桌面端 launchd 代理在用户登录时启动，用户主动退出后不会强制拉起。',
       'settings.backupLogTitle': '备份与脱敏日志',
       'settings.backupRetention': '快照保留数量',
       'settings.logRetention': '审计日志保留条数',
@@ -275,7 +525,7 @@ window.__ModuleLoader__.load({
     }
 
     const STYLES = `
-.xxg-root { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: 780px; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; }
+.xxg-root { box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: 780px; min-width: 0; overflow-x: clip; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; }
 .xxg-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
 .xxg-headMain { display: flex; flex: 1 1 280px; flex-direction: column; gap: 4px; min-width: 0; }
 .xxg-heading { margin: 0; font-size: 15px; line-height: 24px; font-weight: 600; color: var(--dsw-alias-label-primary); }
@@ -284,16 +534,17 @@ window.__ModuleLoader__.load({
 .xxg-tab { border: 0.5px solid transparent; border-radius: var(--dsw-radius-sm, 8px); padding: 5px 11px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
 .xxg-tab:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .xxg-tabActive { border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; }
-.xxg-card { display: flex; flex-direction: column; gap: 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 12px); padding: 12px 14px; background: var(--dsw-alias-bg-layer-1); }
+.xxg-card { display: flex; flex-direction: column; gap: 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 12px); padding: 12px 14px; background: var(--dsw-alias-bg-layer-1); min-width: 0; }
 .xxg-cardSub { background: var(--dsw-alias-bg-layer-2); }
-.xxg-cardHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.xxg-cardHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.xxg-cardHead > * { min-width: 0; max-width: 100%; }
 .xxg-cardTitle { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .xxg-hint { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
-.xxg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 12px; }
-.xxg-stat { display: flex; flex-direction: column; gap: 2px; border: 0.5px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm, 8px); padding: 8px 10px; background: var(--dsw-alias-bg-layer-2); }
+.xxg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); gap: 10px 12px; }
+.xxg-stat { display: flex; flex-direction: column; gap: 2px; border: 0.5px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm, 8px); padding: 8px 10px; background: var(--dsw-alias-bg-layer-2); min-width: 0; }
 .xxg-statLabel { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary); }
 .xxg-statValue { font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
-.xxg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.xxg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
 .xxg-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm, 8px); padding: 5px 11px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; white-space: nowrap; }
 .xxg-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
 .xxg-btn:disabled { cursor: default; opacity: 0.55; }
@@ -313,9 +564,17 @@ window.__ModuleLoader__.load({
 .xxg-label { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary); }
 .xxg-mono { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; overflow-wrap: anywhere; }
 .xxg-pre { margin: 0; max-height: 280px; overflow: auto; border: 0.5px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm, 8px); padding: 8px 10px; background: var(--dsw-alias-bg-base); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 11px; line-height: 16px; white-space: pre-wrap; word-break: break-word; }
-.xxg-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.xxg-list { display: flex; flex-direction: column; gap: 8px; }
+.xxg-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 0.5px solid var(--dsw-alias-border-l1); min-width: 0; }
+.xxg-row > * { min-width: 0; max-width: 100%; }
+.xxg-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .xxg-switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-primary); }
+@media (max-width: 520px) {
+  .xxg-tabs { gap: 4px; }
+  .xxg-tab { padding: 4px 8px; font-size: 12px; }
+  .xxg-card { padding: 10px 11px; }
+  .xxg-actions { gap: 6px; }
+  .xxg-btn { padding: 5px 9px; }
+}
 `
 
     function messageOfError(error) {
@@ -325,12 +584,15 @@ window.__ModuleLoader__.load({
       return String(error)
     }
 
-    function displayText(value, fallback = '') {
+    function displayText(value, fallback = '', activeLocale = '') {
       if (typeof value === 'string') return value
       if (value && typeof value === 'object') {
-        const lang = typeof document !== 'undefined' && typeof document.documentElement?.lang === 'string'
-          ? document.documentElement.lang.toLowerCase()
-          : ''
+        const rawLang = activeLocale
+          || (typeof document !== 'undefined' && typeof document.documentElement?.lang === 'string' ? document.documentElement.lang : '')
+        const lang = String(rawLang || '').toLowerCase()
+        if (lang && typeof value[lang] === 'string' && value[lang].trim()) return value[lang]
+        const base = lang.split('-')[0]
+        if (base && typeof value[base] === 'string' && value[base].trim()) return value[base]
         if (lang.startsWith('zh') && typeof value.zh === 'string') return value.zh
         if (typeof value.en === 'string') return value.en
         const first = Object.values(value).find(v => typeof v === 'string' && v.trim())
@@ -408,9 +670,84 @@ window.__ModuleLoader__.load({
 
     function createSection(ctx, t) {
       const rpc = createRpcClient(ctx)
+      const tf = (key, params) => {
+        let str = t(key)
+        if (typeof str !== 'string') str = String(str ?? key)
+        if (params && typeof params === 'object') {
+          for (const [k, v] of Object.entries(params)) {
+            str = str.replaceAll(`{${k}}`, String(v ?? ''))
+          }
+        }
+        return str
+      }
+      const labelEnum = (prefix, value) => {
+        const key = `${prefix}.${value ?? 'unknown'}`
+        const translated = t(key)
+        return translated && translated !== key ? translated : String(value ?? 'unknown')
+      }
+      const formatStatusReason = st => {
+        if (st?.reasonCode) {
+          const key = `status.reason.${st.reasonCode}`
+          const translated = tf(key, st.reasonParams)
+          if (translated && translated !== key) return translated
+        }
+        return st?.reason ?? ''
+      }
+      const formatUnavailableReason = (code, fallback) => {
+        if (code) {
+          const key = `overview.unavailable.${code}`
+          const translated = t(key)
+          if (translated && translated !== key) return translated
+        }
+        return fallback ?? ''
+      }
+      const formatCheckDetail = c => {
+        const p = c?.params ?? {}
+        if (c?.id === 'CHECK_NODE_RUNTIME') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_NODE_RUNTIME.pass' : 'diag.checkDetail.CHECK_NODE_RUNTIME.bad', p)
+        }
+        if (c?.id === 'CHECK_HOST_EXECUTABLE') {
+          return tf(`diag.checkDetail.CHECK_HOST_EXECUTABLE.${c.status === 'fail' ? 'fail' : (c.status === 'info' ? 'info' : 'pass')}`, p)
+        }
+        if (c?.id === 'CHECK_PROFILE_DIR') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_PROFILE_DIR.pass' : 'diag.checkDetail.CHECK_PROFILE_DIR.warn', p)
+        }
+        if (c?.id === 'CHECK_INSTANCE_HEALTH') {
+          return tf('diag.checkDetail.CHECK_INSTANCE_HEALTH', {
+            desired: labelEnum('status.value', p.desiredState),
+            process: labelEnum('status.value', p.processState),
+            health: labelEnum('status.value', p.healthState),
+          })
+        }
+        if (c?.id === 'CHECK_SUITE_PLUGINS') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_SUITE_PLUGINS.pass' : 'diag.checkDetail.CHECK_SUITE_PLUGINS.fail', p)
+        }
+        if (c?.id === 'CHECK_COMMAND_CONFIG') {
+          return tf(`diag.checkDetail.CHECK_COMMAND_CONFIG.${c.status === 'fail' ? 'fail' : (c.status === 'warn' ? 'warn' : 'pass')}`, p)
+        }
+        if (c?.id === 'CHECK_TRANSACTIONS') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_TRANSACTIONS.pass' : 'diag.checkDetail.CHECK_TRANSACTIONS.fail', p)
+        }
+        if (c?.id === 'CHECK_AUTOSTART') {
+          return p.enabled
+            ? tf('diag.checkDetail.CHECK_AUTOSTART.enabled', { manager: labelEnum('autostart.manager', p.managerKind) })
+            : t('diag.checkDetail.CHECK_AUTOSTART.disabled')
+        }
+        if (c?.id === 'CHECK_MULTI_INSTANCE') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_MULTI_INSTANCE.pass' : 'diag.checkDetail.CHECK_MULTI_INSTANCE.warn', p)
+        }
+        if (c?.id === 'CHECK_COMMAND_SHADOWS_ORPHANS') {
+          return tf('diag.checkDetail.CHECK_COMMAND_SHADOWS_ORPHANS', p)
+        }
+        if (c?.id === 'CHECK_SNAPSHOTS') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_SNAPSHOTS.pass' : 'diag.checkDetail.CHECK_SNAPSHOTS.info', p)
+        }
+        return c?.detail ?? ''
+      }
 
       function GatewaySettingsSection() {
         const [tab, setTab] = React.useState('overview')
+        const [activeLocale, setActiveLocale] = React.useState(() => (typeof ctx.locale?.getLocale === 'function' ? ctx.locale.getLocale()?.active ?? '' : ''))
         const [busy, setBusy] = React.useState(false)
         const [notice, setNotice] = React.useState(null) // { tone, text }
 
@@ -500,6 +837,14 @@ window.__ModuleLoader__.load({
         }
 
         React.useEffect(() => {
+          if (typeof ctx.locale?.subscribe !== 'function') return undefined
+          return ctx.locale.subscribe(() => {
+            const next = typeof ctx.locale?.getLocale === 'function' ? ctx.locale.getLocale()?.active ?? '' : ''
+            setActiveLocale(next)
+          })
+        }, [])
+
+        React.useEffect(() => {
           setNotice(null)
           if (tab === 'overview') void loadOverview()
           else if (tab === 'plugins') void loadPlugins()
@@ -515,7 +860,7 @@ window.__ModuleLoader__.load({
             !overview.standaloneManagerAvailable
               ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
                 h('strong', null, t('overview.managerAbsent')),
-                h('div', null, overview.unavailableReason),
+                h('div', null, formatUnavailableReason(overview.unavailableReasonCode, overview.unavailableReason)),
               )
               : null,
 
@@ -523,16 +868,16 @@ window.__ModuleLoader__.load({
               h('div', { className: 'xxg-cardHead' },
                 h('h3', { className: 'xxg-cardTitle' }, overview.instance?.displayName ?? t('overview.instance')),
                 h('div', { className: 'xxg-actions' },
-                  h('span', { className: pillClass(healthTone(st.healthState)) }, `${t('status.health')}: ${st.healthState ?? 'unknown'}`),
-                  h('span', { className: pillClass('neutral') }, `${t('status.desired')}: ${st.desiredState ?? 'unknown'}`),
-                  h('span', { className: pillClass('neutral') }, `${t('status.process')}: ${st.processState ?? 'unknown'}`),
+                  h('span', { className: pillClass(healthTone(st.healthState)) }, `${t('status.health')}: ${labelEnum('status.value', st.healthState)}`),
+                  h('span', { className: pillClass('neutral') }, `${t('status.desired')}: ${labelEnum('status.value', st.desiredState)}`),
+                  h('span', { className: pillClass('neutral') }, `${t('status.process')}: ${labelEnum('status.value', st.processState)}`),
                 ),
               ),
-              h('p', { className: 'xxg-hint' }, st.reason ?? ''),
+              h('p', { className: 'xxg-hint' }, formatStatusReason(st)),
               h('div', { className: 'xxg-grid' },
                 h('div', { className: 'xxg-stat' },
                   h('span', { className: 'xxg-statLabel' }, t('overview.mode')),
-                  h('span', { className: 'xxg-statValue' }, `${overview.instance?.mode ?? 'unknown'} (${overview.platform?.os ?? ''}/${overview.platform?.arch ?? ''})`),
+                  h('span', { className: 'xxg-statValue' }, `${labelEnum('mode', overview.instance?.mode)} (${overview.platform?.os ?? ''}/${overview.platform?.arch ?? ''})`),
                 ),
                 h('div', { className: 'xxg-stat' },
                   h('span', { className: 'xxg-statLabel' }, t('overview.profile')),
@@ -544,11 +889,15 @@ window.__ModuleLoader__.load({
                 ),
                 h('div', { className: 'xxg-stat' },
                   h('span', { className: 'xxg-statLabel' }, t('overview.autostart')),
-                  h('span', { className: 'xxg-statValue' }, overview.autostart?.configured ? `${t('overview.autostartEnabled')} (${overview.autostart.managerKind})` : t('overview.autostartDisabled')),
+                  h('span', { className: 'xxg-statValue' }, overview.autostart?.configured ? `${t('overview.autostartEnabled')} (${labelEnum('autostart.manager', overview.autostart.managerKind)})` : t('overview.autostartDisabled')),
                 ),
                 h('div', { className: 'xxg-stat' },
                   h('span', { className: 'xxg-statLabel' }, t('overview.commandsSummary')),
-                  h('span', { className: 'xxg-statValue' }, `${overview.commands?.active ?? 0} / ${overview.commands?.total ?? 0} (${overview.commands?.conflicts ?? 0} conflict)`),
+                  h('span', { className: 'xxg-statValue' }, tf('overview.commandsValue', {
+                    active: overview.commands?.active ?? 0,
+                    total: overview.commands?.total ?? 0,
+                    conflicts: overview.commands?.conflicts ?? 0,
+                  })),
                 ),
                 h('div', { className: 'xxg-stat' },
                   h('span', { className: 'xxg-statLabel' }, t('overview.pluginsSummary')),
@@ -599,7 +948,7 @@ window.__ModuleLoader__.load({
                         setPendingAction(null)
                         if (!execRes.ok) setNotice({ tone: 'err', text: execRes.message })
                         else {
-                          setNotice({ tone: 'ok', text: `Task ${execRes.taskId} dispatched (${execRes.action}).` })
+                          setNotice({ tone: 'ok', text: tf('overview.taskDispatched', { taskId: execRes.taskId, action: execRes.action }) })
                           const tRes = await rpc('getTaskStatus')
                           if (tRes.ok && Array.isArray(tRes.tasks)) setTasks(tRes.tasks)
                         }
@@ -629,7 +978,7 @@ window.__ModuleLoader__.load({
                 : h('div', { className: 'xxg-list' }, tasks.map(tk =>
                   h('div', { key: tk.taskId, className: 'xxg-row' },
                     h('span', { className: 'xxg-mono' }, `${tk.taskId} · ${tk.kind}`),
-                    h('span', { className: pillClass(tk.status === 'succeeded' ? 'ok' : (tk.status === 'failed' ? 'err' : 'warn')) }, tk.status),
+                    h('span', { className: pillClass(tk.status === 'succeeded' ? 'ok' : (tk.status === 'failed' ? 'err' : 'warn')) }, labelEnum('task.status', tk.status)),
                   ),
                 )),
             ),
@@ -662,7 +1011,7 @@ window.__ModuleLoader__.load({
                 h('input', {
                   type: 'text',
                   className: 'xxg-input',
-                  style: { flex: '1 1 260px' },
+                  style: { flex: '1 1 180px', minWidth: 0 },
                   value: installSpec,
                   placeholder: t('plugins.installPlaceholder'),
                   onChange: e => setInstallSpec(e.target.value),
@@ -677,8 +1026,9 @@ window.__ModuleLoader__.load({
                     setBusy(false)
                     if (!res.ok) setNotice({ tone: 'err', text: res.message })
                     else {
+                      const installedSpec = installSpec.trim()
                       setInstallSpec('')
-                      setNotice({ tone: 'ok', text: `Installed ${installSpec.trim()}.` })
+                      setNotice({ tone: 'ok', text: tf('plugins.installed', { spec: installedSpec }) })
                       await loadPlugins()
                     }
                   },
@@ -704,7 +1054,7 @@ window.__ModuleLoader__.load({
                       setBusy(false)
                       setPendingSelfUpdate(null)
                       if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                      else setNotice({ tone: 'ok', text: `Gateway self-update handed off to external task ${res.taskId}.` })
+                      else setNotice({ tone: 'ok', text: tf('plugins.selfUpdateDispatched', { taskId: res.taskId }) })
                     },
                   }, t('confirm')),
                   h('button', { type: 'button', className: 'xxg-btn', onClick: () => setPendingSelfUpdate(null) }, t('cancel')),
@@ -717,16 +1067,19 @@ window.__ModuleLoader__.load({
                 h('div', { key: p.name, className: 'xxg-card' },
                   h('div', { className: 'xxg-cardHead' },
                     h('div', null,
-                      h('strong', null, displayText(p.localizedTitle ?? p.title, p.name)),
+                      h('strong', null, displayText(p.localizedTitle ?? p.title, p.name, activeLocale)),
                       ' ',
                       h('span', { className: 'xxg-mono xxg-hint' }, `${p.name}@${p.version}`),
                     ),
                     h('div', { className: 'xxg-actions' },
-                      h('span', { className: pillClass(p.effectiveState === 'running' ? 'ok' : (p.effectiveState === 'failed' ? 'err' : 'neutral')) }, p.effectiveState),
+                      h('span', { className: pillClass(p.effectiveState === 'running' ? 'ok' : (p.effectiveState === 'failed' ? 'err' : 'neutral')) }, labelEnum('plugins.state', p.effectiveState)),
                       h('span', { className: pillClass(p.compatibility?.compatible ? 'ok' : 'err') }, p.compatibility?.compatible ? t('plugins.compatible') : t('plugins.incompatible')),
+                      (p.enginesDsh ?? p.compatibility?.enginesDsh)
+                        ? h('span', { className: 'xxg-pill xxg-mono' }, tf('plugins.enginesRange', { range: p.enginesDsh ?? p.compatibility?.enginesDsh }))
+                        : null,
                     ),
                   ),
-                  (p.localizedDescription || p.description) ? h('p', { className: 'xxg-hint' }, displayText(p.localizedDescription ?? p.description, '')) : null,
+                  (p.localizedDescription || p.description) ? h('p', { className: 'xxg-hint' }, displayText(p.localizedDescription ?? p.description, '', activeLocale)) : null,
                   p.error ? h('div', { className: 'xxg-banner xxg-bannerErr' }, messageOfError(p.error)) : null,
                   h('div', { className: 'xxg-actions' },
                     h('button', {
@@ -742,7 +1095,7 @@ window.__ModuleLoader__.load({
                         })
                         setBusy(false)
                         if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                        else { setNotice({ tone: 'ok', text: `${p.name} updated.` }); await loadPlugins() }
+                        else { setNotice({ tone: 'ok', text: tf('plugins.updated', { name: p.name }) }); await loadPlugins() }
                       },
                     }, p.enabled ? t('plugins.disable') : t('plugins.enable')),
                     h('button', {
@@ -756,13 +1109,13 @@ window.__ModuleLoader__.load({
                         if (res.previewOnly && res.requiresExternalTask) {
                           setPendingSelfUpdate({ action: 'update', disruptionPreview: res.disruptionPreview })
                         } else if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                        else { setNotice({ tone: 'ok', text: `${p.name} updated.` }); await loadPlugins() }
+                        else { setNotice({ tone: 'ok', text: tf('plugins.updated', { name: p.name }) }); await loadPlugins() }
                       },
                     }, p.isGatewaySelf ? t('plugins.selfUpdate') : t('plugins.update')),
                     h('input', {
                       type: 'text',
                       className: 'xxg-input',
-                      style: { width: '170px' },
+                      style: { flex: '1 1 150px', minWidth: 0, maxWidth: '220px' },
                       placeholder: t('plugins.rollbackPlaceholder'),
                       value: rollbackSpecs[p.name] ?? '',
                       onChange: e => setRollbackSpecs({ ...rollbackSpecs, [p.name]: e.target.value }),
@@ -779,7 +1132,7 @@ window.__ModuleLoader__.load({
                         if (res.previewOnly && res.requiresExternalTask) {
                           setPendingSelfUpdate({ action: 'rollback', spec: target, disruptionPreview: res.disruptionPreview })
                         } else if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                        else { setNotice({ tone: 'ok', text: `${p.name} rolled back.` }); await loadPlugins() }
+                        else { setNotice({ tone: 'ok', text: tf('plugins.rolledBack', { name: p.name }) }); await loadPlugins() }
                       },
                     }, t('plugins.rollback')),
                     !p.isGatewaySelf
@@ -792,7 +1145,7 @@ window.__ModuleLoader__.load({
                           const res = await rpc('manageSuitePlugin', { action: 'uninstall', packageName: p.name })
                           setBusy(false)
                           if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                          else { setNotice({ tone: 'ok', text: `${p.name} uninstalled.` }); await loadPlugins() }
+                          else { setNotice({ tone: 'ok', text: tf('plugins.uninstalled', { name: p.name }) }); await loadPlugins() }
                         },
                       }, t('plugins.uninstall'))
                       : null,
@@ -837,7 +1190,7 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('div', { className: 'xxg-field' },
-                  h('label', { className: 'xxg-label' }, 'Search'),
+                  h('label', { className: 'xxg-label' }, t('commands.search')),
                   h('input', {
                     type: 'text',
                     className: 'xxg-input',
@@ -867,11 +1220,13 @@ window.__ModuleLoader__.load({
                       (cmd.effectiveAliases ?? []).map(a => h('span', { key: a, className: 'xxg-pill xxg-mono', style: { marginRight: '4px' } }, `/${a}`)),
                     ),
                     h('div', { className: 'xxg-actions' },
-                      h('span', { className: pillClass(stateTone) }, cmd.registrationState),
+                      h('span', { className: pillClass(stateTone) }, labelEnum('commands.regState', cmd.registrationState)),
                       h('span', { className: pillClass('neutral') }, cmd.pluginId),
                     ),
                   ),
-                  cmd.description ? h('p', { className: 'xxg-hint' }, cmd.description) : null,
+                  (cmd.localizedDescription || cmd.description)
+                    ? h('p', { className: 'xxg-hint' }, displayText(cmd.localizedDescription ?? cmd.description, cmd.description ?? '', activeLocale))
+                    : null,
                   cmd.conflicts?.length > 0
                     ? h('div', { className: 'xxg-banner xxg-bannerErr' },
                       h('strong', null, `${t('commands.conflicts')}: `),
@@ -935,7 +1290,7 @@ window.__ModuleLoader__.load({
                             if (!res.ok) setNotice({ tone: 'err', text: res.message })
                             else {
                               setEditingCmd(null)
-                              setNotice({ tone: 'ok', text: `Saved ${cmd.commandKey}.` })
+                              setNotice({ tone: 'ok', text: tf('commands.saved', { commandKey: cmd.commandKey }) })
                               await loadCommands()
                             }
                           },
@@ -965,7 +1320,7 @@ window.__ModuleLoader__.load({
                             const res = await rpc('resetCommand', { commandKey: cmd.commandKey })
                             setBusy(false)
                             if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                            else { setNotice({ tone: 'ok', text: `Reset ${cmd.commandKey} to defaults.` }); await loadCommands() }
+                            else { setNotice({ tone: 'ok', text: tf('commands.resetDone', { commandKey: cmd.commandKey }) }); await loadCommands() }
                           },
                         }, t('commands.reset'))
                         : null,
@@ -979,7 +1334,7 @@ window.__ModuleLoader__.load({
                             const res = await rpc('pruneOrphanCommand', { commandKey: cmd.commandKey })
                             setBusy(false)
                             if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                            else { setNotice({ tone: 'ok', text: `Pruned orphan override ${cmd.commandKey}.` }); await loadCommands() }
+                            else { setNotice({ tone: 'ok', text: tf('commands.pruned', { commandKey: cmd.commandKey }) }); await loadCommands() }
                           },
                         }, t('commands.prune'))
                         : null,
@@ -991,6 +1346,7 @@ window.__ModuleLoader__.load({
 
         function renderDiagnosticsTab() {
           const findings = diagData?.findings ?? []
+          const checks = Array.isArray(diagData?.checks) ? diagData.checks : []
           return h('div', { className: 'xxg-list' },
             h('div', { className: 'xxg-card' },
               h('div', { className: 'xxg-cardHead' },
@@ -1021,15 +1377,39 @@ window.__ModuleLoader__.load({
                     const res = await rpc('createBackup', { reason: 'ui diagnostics snapshot' })
                     setBusy(false)
                     if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                    else { setNotice({ tone: 'ok', text: `Created backup ${res.snapshot.snapshotId}.` }); await loadDiagnostics(diagData?.mode || 'quick') }
+                    else { setNotice({ tone: 'ok', text: tf('diag.backupCreated', { snapshotId: res.snapshot.snapshotId }) }); await loadDiagnostics(diagData?.mode || 'quick') }
                   },
                 }, t('diag.createBackup')),
               ),
             ),
 
+            checks.length > 0
+              ? h('div', { className: 'xxg-card' },
+                h('div', { className: 'xxg-cardHead' },
+                  h('h3', { className: 'xxg-cardTitle' }, tf('diag.checksTitle', { mode: labelEnum('diag.mode', diagData?.mode || 'quick') })),
+                  h('span', { className: 'xxg-pill' }, tf('diag.checksSummary', {
+                    passed: diagData?.counts?.checksPassed ?? checks.filter(c => c.status === 'pass').length,
+                    total: diagData?.counts?.checksTotal ?? checks.length,
+                  })),
+                ),
+                h('div', { className: 'xxg-list' }, checks.map(c => {
+                  const tone = c.status === 'pass' ? 'ok' : (c.status === 'fail' ? 'err' : (c.status === 'warn' ? 'warn' : 'neutral'))
+                  const titleKey = `diag.checkTitle.${c.id}`
+                  const titleText = t(titleKey)
+                  return h('div', { key: c.id, className: 'xxg-row' },
+                    h('div', null,
+                      h('div', null, titleText && titleText !== titleKey ? titleText : c.title),
+                      h('div', { className: 'xxg-hint' }, formatCheckDetail(c)),
+                    ),
+                    h('span', { className: pillClass(tone) }, labelEnum('diag.checkStatus', c.status)),
+                  )
+                })),
+              )
+              : null,
+
             repairPreview
               ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
-                h('div', null, `Repair preview: ${repairPreview.repairActionId}`),
+                h('div', null, tf('diag.repairPreview', { actionId: repairPreview.repairActionId })),
                 h('div', { className: 'xxg-hint' }, repairPreview.preview?.recoveryConditions ?? ''),
                 h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
                   h('button', {
@@ -1042,7 +1422,7 @@ window.__ModuleLoader__.load({
                       setBusy(false)
                       setRepairPreview(null)
                       if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                      else { setNotice({ tone: 'ok', text: 'Repair applied.' }); await loadDiagnostics('full') }
+                      else { setNotice({ tone: 'ok', text: t('diag.repairApplied') }); await loadDiagnostics('full') }
                     },
                   }, t('diag.applyRepair')),
                   h('button', { type: 'button', className: 'xxg-btn', onClick: () => setRepairPreview(null) }, t('cancel')),
@@ -1055,7 +1435,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'xxg-cardHead' },
                   h('strong', null, f.title),
                   h('div', { className: 'xxg-actions' },
-                    h('span', { className: pillClass(f.severity === 'error' ? 'err' : (f.severity === 'warning' ? 'warn' : 'neutral')) }, f.severity),
+                    h('span', { className: pillClass(f.severity === 'error' ? 'err' : (f.severity === 'warning' ? 'warn' : 'neutral')) }, labelEnum('diag.severity', f.severity)),
                     h('span', { className: 'xxg-pill xxg-mono' }, f.id),
                     f.cliOnly ? h('span', { className: pillClass('brand') }, t('diag.cliOnly')) : null,
                   ),
@@ -1108,7 +1488,10 @@ window.__ModuleLoader__.load({
               h('h3', { className: 'xxg-cardTitle' }, t('diag.backups')),
               restorePreview
                 ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
-                  h('div', null, `Restore ${restorePreview.snapshotId}: ${(restorePreview.wouldRestore ?? []).join(', ')}`),
+                  h('div', null, tf('diag.restoreConfirmText', {
+                    snapshotId: restorePreview.snapshotId,
+                    files: (restorePreview.wouldRestore ?? []).join(', ') || t('none'),
+                  })),
                   h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
                     h('button', {
                       type: 'button',
@@ -1120,7 +1503,7 @@ window.__ModuleLoader__.load({
                         setBusy(false)
                         setRestorePreview(null)
                         if (!res.ok) setNotice({ tone: 'err', text: res.message })
-                        else setNotice({ tone: 'ok', text: `Restored snapshot ${res.snapshotId}.` })
+                        else setNotice({ tone: 'ok', text: tf('diag.restoredSnapshot', { snapshotId: res.snapshotId }) })
                       },
                     }, t('diag.restoreApply')),
                     h('button', { type: 'button', className: 'xxg-btn', onClick: () => setRestorePreview(null) }, t('cancel')),
@@ -1133,12 +1516,12 @@ window.__ModuleLoader__.load({
                   h('div', { key: b.snapshotId, className: 'xxg-row' },
                     h('div', null,
                       h('div', { className: 'xxg-mono' }, b.snapshotId),
-                      h('div', { className: 'xxg-hint' }, `${b.reason ?? ''} · ${(b.copiedFiles ?? []).length} file(s)`),
+                      h('div', { className: 'xxg-hint' }, `${b.reason ?? ''} · ${tf('diag.fileCount', { count: (b.copiedFiles ?? []).length })}`),
                     ),
                     h('button', {
                       type: 'button',
                       className: 'xxg-btn',
-                      disabled: busy || b.irreversibleAfter,
+                      disabled: busy || b.irreversibleAfter || (b.copiedFiles ?? []).length === 0,
                       onClick: async () => {
                         setBusy(true)
                         const res = await rpc('restoreBackup', { snapshotId: b.snapshotId, dryRun: true })
@@ -1163,7 +1546,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'xxg-card' },
               h('h3', { className: 'xxg-cardTitle' }, t('settings.autostartTitle')),
               !settingsData.standaloneManagerAvailable
-                ? h('p', { className: 'xxg-hint' }, settingsData.unavailableReason)
+                ? h('p', { className: 'xxg-hint' }, formatUnavailableReason(settingsData.unavailableReasonCode, settingsData.unavailableReason))
                 : h('div', { className: 'xxg-list' },
                   h('label', { className: 'xxg-switch' },
                     h('input', {
@@ -1201,7 +1584,16 @@ window.__ModuleLoader__.load({
                         : null,
                     )
                     : null,
-                  recoveryInfo?.note ? h('p', { className: 'xxg-hint' }, recoveryInfo.note) : null,
+                  (recoveryInfo?.noteKey || recoveryInfo?.note)
+                    ? h('p', { className: 'xxg-hint' }, (() => {
+                      if (recoveryInfo?.noteKey) {
+                        const k = `settings.recoveryNote.${recoveryInfo.noteKey}`
+                        const tr = t(k)
+                        if (tr && tr !== k) return tr
+                      }
+                      return recoveryInfo?.note ?? ''
+                    })())
+                    : null,
                 ),
             ),
 

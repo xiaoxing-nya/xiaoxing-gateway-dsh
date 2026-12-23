@@ -7,5 +7,11 @@
 - 实现跨平台共享管理核心（`deploy/core/`）、一次性分离执行器（`runner.mjs`）、非交互 CLI 与交互菜单（`cli.mjs`）及 Windows/Linux/macOS 引导入口（`xiaoxing.ps1` / `xiaoxing.sh`）。
 - 新增免克隆单文件远程引导脚本（`install.sh` / `install.ps1`）、从 0 一键部署命令（`setup`）、真实 Web CLI（`npm install --prefix` + 自动配齐 `pnpm`）与 Windows x64 官方 `stable.yml` Desktop 安装/升级/SHA-512 校验/失败自动回退执行器，以及纯 Node `app.asar` Desktop 版本识别。
 - `install.sh` / `install.ps1` 补齐无 Node.js / 低版本 Node.js 机器的免 root 便携 Node.js 24 自动拉取与 `SHASUMS256.txt` 校验（隔离安装到 `~/.dsh/xiaoxing/runtime/node`），修复 `xiaoxing.sh` 经 `~/.local/bin/xiaoxing` 软链调用时的路径解析，并确保 `xiaoxing.sh` / `xiaoxing.ps1` / `platform.mjs`（含 `systemd`、`launchd` 配置）全链路透传便携运行时 `PATH`。
+- 修复三端实测暴露的全部关键缺陷：
+  - Windows 进程生命周期：补齐基于 PowerShell CIM（`-EncodedCommand`）的 `inspectProcess` 进程归属核验、`startInstance` 直接解析 `dsh.cmd` 为 `node.exe` 启动（消除 `cmd.exe` 包装层、修复 PID 漂移与 0 字节实例日志）、`stopInstance` 使用 `taskkill /T` 清理进程树，并修复全平台 `lastHealthyAt` 持久化与 `start` 后等待 Web 端点就绪。
+  - Node.js 严格 SemVer 门禁：`install.sh`、`install.ps1` 与 `doctor` 统一按 `^24.22.3 || >=26.13.1` 精确到补丁号校验（拦截如 macOS `v24.22.1` 并自动安装便携 Node 24 / 在诊断中提示）。
+  - CLI `PATH` 快捷命令：`install.sh` 无条件创建 `~/.local/bin/xiaoxing`（可选写入 shell rc），`install.ps1` 创建 `%USERPROFILE%\.dsh\xiaoxing\bin\xiaoxing.cmd` 并加入用户 `PATH`（保持便携 Node 隔离，支持 `XIAOXING_NO_MODIFY_PATH=1`）。
+  - 配置快照与 `engines.dsh` 校验：首次安装跳过空 0 文件预装快照，并在 `setup` 完成后落盘真实基线快照；`SuitePluginCoordinator` 从已安装插件 `package.json` 读取实际 `engines.dsh` 声明并在 UI 与诊断中展示。
+  - 前端五页双语与诊断体验：补全中文/英文全部状态枚举、原因文案、自启动说明、`Search` 标签与 `/xstatus`/`/xcommands` 多语描述，诊断页展开全部已执行检查项（`checks[]`），并优化 390px 窄屏卡片与表单换行。
 - 实现当前实例 Host Remote 服务（`xiaoxingGateway`，20 个方法）与 `设置 → 小星网关` Client 设置页（EN/ZH 双语、DSH 原生主题令牌、严格单实例与只读 DSH 版本边界）。
-- 完成 5 套 21 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 CNB Debian 13 Linux 无全局 `pnpm` 空白环境中完成 `install.sh` 免克隆管道引导、`setup --mode web --start` 从 0 安装真实 `@deepseek-ai/dsh@0.3.0-rc.4` 与 `@xiaoxing/gateway`、实时 HTTP Remote RPC、真实 `dsh upgrade`（`0.3.0-rc.5`）与 `dsh rollback`（`0.3.0-rc.4`）及一次性重启验收（详见 `docs/acceptance-matrix.md`）。
+- 完成 5 套 23 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 Windows 与 CNB Debian 13 Linux 空白环境中完成实机验收（详见 `docs/acceptance-matrix.md`）。

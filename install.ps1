@@ -63,14 +63,20 @@ function Test-NodeCompatible([string]$NodeExe) {
   try {
     $ver = (& $NodeExe -v 2>$null)
     if (-not $ver) { return $false }
-    $clean = $ver.Trim().TrimStart('v')
+    $clean = ($ver.Trim().TrimStart('v') -split '[-+]')[0]
     $parts = $clean.Split('.')
-    if ($parts.Length -lt 2) { return $false }
+    if ($parts.Length -lt 3) { return $false }
     $major = [int]$parts[0]
     $minor = [int]$parts[1]
-    if ($major -gt 24) { return $true }
-    if ($major -eq 24 -and $minor -ge 22) { return $true }
-    return $false
+    $patch = [int]$parts[2]
+    # Matches DSH engines.node: ^24.22.3 || >=26.13.1
+    if ($major -eq 24) {
+      return ($minor -gt 22) -or ($minor -eq 22 -and $patch -ge 3)
+    }
+    if ($major -eq 26) {
+      return ($minor -gt 13) -or ($minor -eq 13 -and $patch -ge 1)
+    }
+    return $major -gt 26
   } catch {
     return $false
   }
@@ -92,7 +98,7 @@ function Install-PortableNode([string]$WorkDir) {
     if ($channel -notmatch '^(latest-|v)') { $channel = "v$channel" }
     $shaUrl = "$NodeMirror/$channel/SHASUMS256.txt"
     $shaFile = Join-Path $nodeWork 'SHASUMS256.txt'
-    Write-Info "Node.js >= 24 not found; resolving official portable Node.js ($target) from $shaUrl ..."
+    Write-Info "Compatible Node.js (^24.22.3 || >=26.13.1) not found; resolving official portable Node.js ($target) from $shaUrl ..."
     Get-FileFromSource $shaUrl $shaFile
 
     $matchLine = Get-Content -LiteralPath $shaFile | Where-Object { $_ -match "  node-v[0-9]+\.[0-9]+\.[0-9]+-$target\.zip$" } | Select-Object -First 1
@@ -254,7 +260,65 @@ try {
   }
 
   $Runner = Join-Path $TargetDeploy 'xiaoxing.ps1'
+  $CliMjs = Join-Path $TargetDeploy 'core\cli.mjs'
+  $BinDir = Join-Path $DshHome 'xiaoxing\bin'
+  $ShimCmd = Join-Path $BinDir 'xiaoxing.cmd'
+  $ShimCreated = $false
+  try {
+    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+    $shimLines = @(
+      '@echo off',
+      'setlocal',
+      'set "XX_HOME=%DSH_HOME%"',
+      'if "%XX_HOME%"=="" set "XX_HOME=%USERPROFILE%\.dsh"',
+      ('set "XX_CLI=' + $CliMjs + '"'),
+      'if not "%XIAOXING_NODE%"=="" if exist "%XIAOXING_NODE%" (',
+      '  for %%I in ("%XIAOXING_NODE%") do set "PATH=%%~dpI;%PATH%"',
+      '  "%XIAOXING_NODE%" "%XX_CLI%" %*',
+      '  exit /b %ERRORLEVEL%',
+      ')',
+      'if exist "%XX_HOME%\xiaoxing\runtime\node\node.exe" (',
+      '  set "PATH=%XX_HOME%\xiaoxing\runtime\node;%PATH%"',
+      '  "%XX_HOME%\xiaoxing\runtime\node\node.exe" "%XX_CLI%" %*',
+      '  exit /b %ERRORLEVEL%',
+      ')',
+      'where node >nul 2>&1 && (',
+      '  node "%XX_CLI%" %*',
+      '  exit /b %ERRORLEVEL%',
+      ')',
+      ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $Runner + '" %*'),
+      'exit /b %ERRORLEVEL%'
+    )
+    [System.IO.File]::WriteAllText($ShimCmd, ($shimLines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
+    $ShimCreated = $true
+    if ($env:PATH -notlike "*$BinDir*") {
+      $env:PATH = "$BinDir;$env:PATH"
+    }
+    if ($env:XIAOXING_NO_MODIFY_PATH -ne '1') {
+      try {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $parts = @()
+        if ($userPath) { $parts = $userPath.Split(';') | Where-Object { $_ -and $_.Trim() -ne '' } }
+        $existsInUserPath = $false
+        foreach ($p in $parts) {
+          if ($p.Trim().TrimEnd('\').ToLowerInvariant() -eq $BinDir.TrimEnd('\').ToLowerInvariant()) {
+            $existsInUserPath = $true
+            break
+          }
+        }
+        if (-not $existsInUserPath) {
+          $nextPath = if ($parts.Count -gt 0) { ($parts + $BinDir) -join ';' } else { $BinDir }
+          [Environment]::SetEnvironmentVariable('Path', $nextPath, 'User')
+          Write-Info "Added $BinDir to User PATH for future terminals (portable Node stays isolated)."
+        }
+      } catch {}
+    }
+  } catch {}
+
   Write-Info "Standalone CLI installed to: $Runner"
+  if ($ShimCreated) {
+    Write-Info "CLI command shim created at: $ShimCmd"
+  }
   if (Test-Path -LiteralPath $TempDir) {
     Remove-Item -Recurse -Force -LiteralPath $TempDir -ErrorAction SilentlyContinue
   }
@@ -264,22 +328,23 @@ try {
     return $LASTEXITCODE
   }
 
+  $DisplayCmd = if ($ShimCreated) { 'xiaoxing' } else { "& `"$Runner`"" }
   [Console]::Error.WriteLine(@"
 
 XiaoxingBot Gateway standalone CLI is ready!
 Run one of the following commands to continue:
 
   # Preview a full from-scratch Web setup (no files/processes modified):
-  & "$Runner" setup --mode web --dry-run
+  $DisplayCmd setup --mode web --dry-run
 
   # Install DSH Web + register loopback instance + install @xiaoxing/gateway + start:
-  & "$Runner" setup --mode web --start
+  $DisplayCmd setup --mode web --start
 
   # Preview Windows Desktop installation from verified official feed:
-  & "$Runner" setup --mode desktop --dry-run
+  $DisplayCmd setup --mode desktop --dry-run
 
   # Discover existing DSH installations (read-only):
-  & "$Runner" discover
+  $DisplayCmd discover
 "@)
 } finally {
   if (Test-Path -LiteralPath $TempDir) {

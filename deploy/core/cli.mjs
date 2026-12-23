@@ -431,8 +431,13 @@ function formatHumanSummary(cmd, sub, data) {
   }
   if (cmd === 'doctor' && (!sub || sub === 'check') && Array.isArray(data.findings)) {
     const lines = [
-      `Diagnostics (${data.mode}) for ${data.instanceId ?? 'none'}: ${data.healthy ? 'HEALTHY' : 'ISSUES FOUND'} (${data.counts.error} error, ${data.counts.warning} warning, ${data.counts.info} info)`,
+      `Diagnostics (${data.mode}) for ${data.instanceId ?? 'none'}: ${data.healthy ? 'HEALTHY' : 'ISSUES FOUND'} (${data.counts.checksPassed ?? 0}/${data.counts.checksTotal ?? 0} checks passed; ${data.counts.error} error, ${data.counts.warning} warning, ${data.counts.info} info)`,
     ]
+    if (Array.isArray(data.checks) && data.checks.length > 0 && (data.mode === 'full' || data.findings.length === 0)) {
+      for (const c of data.checks) {
+        lines.push(`- [${String(c.status).toUpperCase()}] ${c.title}: ${c.detail}`)
+      }
+    }
     for (const f of data.findings) {
       lines.push(`- [${f.severity.toUpperCase()}] ${f.id}: ${f.title}`)
       lines.push(`  Advice: ${f.recommendation}${f.repairActionId ? ` (repair: ${f.repairActionId})` : ''}`)

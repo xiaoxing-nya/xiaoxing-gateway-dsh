@@ -409,6 +409,62 @@ test('SuitePluginCoordinator normalizes real DSH 0.3.0-rc.4 LocalizedText, Manag
   const failedRemove = await coord.managePlugin({ action: 'uninstall', packageName: '@xiaoxing/broken-ext' })
   assert.equal(failedRemove.ok, false)
   assert.match(failedRemove.message, /not-removable/)
+
+  // Real DSH BundleInfo omits `bundle.engines`; SuitePluginCoordinator must resolve actual engines.dsh from disk!
+  assert.equal(gw.enginesDsh, '^0.3.0-rc.4')
+  assert.equal(gw.compatibility.compatible, true)
+  assert.equal(gw.compatibility.enginesDsh, '^0.3.0-rc.4')
+  assert.match(gw.compatibility.reason, /\^0\.3\.0-rc\.4/)
+
+  // Also verify resolving engines.dsh from profile node_modules/<pkg>/package.json for another @xiaoxing/* bundle
+  const profDir = await mkdtemp(join(tmpdir(), 'xxgw-prof-engines-'))
+  try {
+    const extDir = join(profDir, 'node_modules', '@xiaoxing', 'sample-ext')
+    await mkdir(extDir, { recursive: true })
+    await writeFile(join(extDir, 'package.json'), JSON.stringify({ name: '@xiaoxing/sample-ext', version: '0.1.0', engines: { dsh: '^0.4.0' } }))
+    const coord2 = new SuitePluginCoordinator({
+      getPluginManager: () => ({
+        async listBundles() {
+          return [{ name: '@xiaoxing/sample-ext', version: '0.1.0', installed: true, enabled: true, rows: [] }]
+        },
+        async listPlugins() { return [] },
+      }),
+      getDshVersion: async () => '0.3.0-rc.4',
+      getProfileDir: () => profDir,
+    })
+    const listed2 = await coord2.listSuitePlugins()
+    assert.equal(listed2.plugins[0].enginesDsh, '^0.4.0')
+    assert.equal(listed2.plugins[0].compatibility.compatible, false)
+  } finally {
+    await rm(profDir, { recursive: true, force: true })
+  }
+})
+
+test('Built-in /xstatus and /xcommands provide localized EN/ZH descriptions without leaking Chinese into English UI', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xxgw-cmd-i18n-'))
+  try {
+    const native = createMockNativeCommands()
+    const pm = createMockPluginManager()
+    const ctx = createMockHostContext({ commands: native, pluginManager: pm })
+    apply(ctx, { dataDir: dir, profile: 'web' })
+    await new Promise(r => setTimeout(r, 40))
+    const svc = ctx._provided.get(SERVICE_KEY)
+    const listRes = await svc.listCommands()
+    assert.equal(listRes.ok, true)
+    const xstatus = listRes.commands.find(c => c.commandId === 'status')
+    const xcommands = listRes.commands.find(c => c.commandId === 'commands')
+    assert.ok(xstatus && xcommands)
+    assert.doesNotMatch(xstatus.description, /[\u4e00-\u9fff]/u)
+    assert.doesNotMatch(xcommands.description, /[\u4e00-\u9fff]/u)
+    assert.ok(xstatus.localizedDescription?.en && xstatus.localizedDescription?.zh)
+    assert.ok(xcommands.localizedDescription?.en && xcommands.localizedDescription?.zh)
+    const diag = await svc.runDiagnostics({ mode: 'full' })
+    assert.equal(diag.ok, true)
+    assert.ok(Array.isArray(diag.checks) && diag.checks.length >= 5)
+    ctx.disposeAll()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 let passed = 0
