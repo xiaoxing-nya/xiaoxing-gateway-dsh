@@ -13,11 +13,11 @@
  * @module deploy/core/manager
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, rm } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildRedactedDiagnosticReport, isXiaoxingPackage, runDiagnostics } from './diagnostics.mjs'
@@ -123,6 +123,22 @@ function normalizePluginArtifactKey(spec, sha = null) {
  * without a `status` or runtime verification proof) are preserved as `legacy_unverified` and NEVER
  * trusted as runtime-verified recovery candidates until re-verified (R3-06).
  */
+export function classifyInstanceTasks(tasks, instanceId, { ignoreTaskId = null, isPidAliveFn = checkPidAlive } = {}) {
+  const activeTasks = []
+  const stalledTasks = []
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (!t || t.instanceId !== instanceId) continue
+    if (t.status !== 'running' && t.status !== 'queued') continue
+    if (ignoreTaskId && (t.taskId === ignoreTaskId || t.id === ignoreTaskId)) continue
+    if (t.status === 'running' && Number.isInteger(t.holderPid) && t.holderPid > 0 && !isPidAliveFn(t.holderPid)) {
+      stalledTasks.push({ ...t, holderAlive: false })
+    } else {
+      activeTasks.push(t.status === 'running' && Number.isInteger(t.holderPid) && t.holderPid > 0 ? { ...t, holderAlive: true } : t)
+    }
+  }
+  return { activeTasks, stalledTasks }
+}
+
 function normalizePluginHistoryEntry(entry) {
   if (!entry || typeof entry !== 'object') return null
   if (!entry.status) {
@@ -1171,10 +1187,10 @@ export class GatewayManager {
     const { instance, installation, profile } = target
 
     const interrupted = await detectInterruptedTransactions(this.store)
-    const activeTasks = (await this.store.listTasks(20)).filter(t =>
-      t.instanceId === instance.id
-      && (t.status === 'running' || t.status === 'queued')
-      && (!ignoreTaskId || t.id !== ignoreTaskId),
+    const { activeTasks, stalledTasks } = classifyInstanceTasks(
+      await this.store.listTasks(20),
+      instance.id,
+      { ignoreTaskId },
     )
     const inMaintenance = activeTasks.length > 0
 
@@ -1199,7 +1215,7 @@ export class GatewayManager {
       processInfo,
       httpProbe,
       inMaintenance,
-      hasDegradedDiagnostics: interrupted.length > 0,
+      hasDegradedDiagnostics: interrupted.length > 0 || stalledTasks.length > 0,
       inCurrentHostProcess,
     })
 
@@ -1242,6 +1258,7 @@ export class GatewayManager {
       autostart,
       interruptedTransactions: interrupted.length,
       activeTasks,
+      stalledTasks,
       offlineMode: !inCurrentHostProcess,
     }
   }
@@ -1814,9 +1831,26 @@ export class GatewayManager {
     const nextRecovery = policyPatch.crashRecovery ?? instance.autostartPolicy.crashRecovery ?? 'none'
 
     if (nextEnabled && !modeCaps.supportedScopes.includes(nextScope)) {
+      // F4: Give explicit machine-readable privilege / SCM wrapper errors for Windows Web boot scope
+      // instead of a bare `UNSUPPORTED_PLATFORM (Supported: login)`.
+      if (nextScope === 'boot' && instance.mode === 'web' && caps.platform === 'win32') {
+        if (!caps.isElevated && modeCaps.bootRequiresPrivilege) {
+          throw makeError(
+            'PRIVILEGE_REQUIRED',
+            `Windows boot-level service requires Administrator privileges${modeCaps.bootRequiresServiceWrapper && !modeCaps.windowsServiceWrapper ? ' and a Win32 SCM service wrapper (XIAOXING_WINDOWS_SERVICE_WRAPPER pointing to WinSW/NSSM)' : ''}. ${modeCaps.bootUnavailableReason ?? 'Use --scope login for Task Scheduler logon autostart instead.'}`,
+          )
+        }
+        if (modeCaps.bootRequiresServiceWrapper && !modeCaps.windowsServiceWrapper) {
+          throw makeError(
+            'SERVICE_WRAPPER_REQUIRED',
+            modeCaps.bootUnavailableReason ?? 'Windows boot services require a Win32 SCM service wrapper (XIAOXING_WINDOWS_SERVICE_WRAPPER pointing to WinSW/NSSM); plain Node.js/dsh.cmd cannot answer Windows SCM directly. Use --scope login instead.',
+          )
+        }
+      }
+      const extraReason = nextScope === 'boot' && modeCaps.bootUnavailableReason ? ` Reason: ${modeCaps.bootUnavailableReason}` : ''
       throw makeError(
         'UNSUPPORTED_PLATFORM',
-        `Autostart scope "${nextScope}" is not supported for ${instance.mode} on ${caps.platform}. Supported: ${modeCaps.supportedScopes.join(', ') || 'none'}`,
+        `Autostart scope "${nextScope}" is not supported for ${instance.mode} on ${caps.platform}. Supported: ${modeCaps.supportedScopes.join(', ') || 'none'}.${extraReason}`,
       )
     }
     if (nextEnabled && nextRecovery === 'os-managed') {
@@ -3808,6 +3842,18 @@ export class GatewayManager {
       const txId = repairActionId.slice('recover_tx:'.length)
       return recoverInterruptedTransaction(this.store, txId, { dryRun: false })
     }
+    if (repairActionId.startsWith('recover_task:')) {
+      const taskId = repairActionId.slice('recover_task:'.length)
+      return this.resumeStalledTask(taskId, {
+        dryRun: false,
+        executeInline: caller === 'cli',
+      })
+    }
+    if (repairActionId === 'repair_web_profile_template') {
+      const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: false })
+      const res = await this.platform.runDshPluginCli(target.installation, target.profile, ['add', '@deepseek-ai/dsh-web-app'], { dryRun: false })
+      return { ok: Boolean(res?.ok), repairActionId, result: res, ...(res?.ok ? {} : { message: res?.message ?? 'Failed to install @deepseek-ai/dsh-web-app' }) }
+    }
     if (repairActionId.startsWith('disable_xiaoxing_plugin:')) {
       const pkg = repairActionId.slice('disable_xiaoxing_plugin:'.length)
       if (!isXiaoxingPackage(pkg)) {
@@ -3826,18 +3872,36 @@ export class GatewayManager {
   }
 
   async exportRedactedReport(instanceId, extra = {}) {
+    const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: false }).catch(() => null)
     const diag = await this.runDiagnosticsForInstance(instanceId, { mode: 'full', caller: extra.caller ?? 'cli', liveContext: extra.liveContext ?? {} })
     const transactions = await this.store.listTransactions(15)
     const tasks = await this.store.listTasks(15)
     const events = await this.store.readEvents({ limit: 50, instanceId: diag.instanceId })
     const settings = await this.store.readSettings()
+    const redactPathCandidates = settings.redactPathsInReports
+      ? [
+        this.store.stateDir,
+        target?.profile?.profileDir,
+        target?.profile?.dshHome,
+        target?.installation?.installDir,
+        target?.installation?.executablePath,
+        target?.installation?.cliPath,
+        homedir(),
+        tmpdir(),
+        process.env.USERPROFILE,
+        process.env.HOME,
+        process.env.LOCALAPPDATA,
+        process.env.APPDATA,
+      ].filter(p => typeof p === 'string' && p.trim().length > 0)
+      : []
     return buildRedactedDiagnosticReport({
       diagnostics: diag,
       recentTransactions: transactions,
       recentTasks: tasks,
       recentEvents: events,
     }, {
-      redactPaths: settings.redactPathsInReports ? [this.store.stateDir] : [],
+      redactPaths: redactPathCandidates,
+      redactUserPaths: Boolean(settings.redactPathsInReports),
     })
   }
 
@@ -3944,11 +4008,58 @@ export class GatewayManager {
   async getTask(taskId) {
     const task = await this.store.getTask(taskId)
     if (!task) throw makeError('TASK_NOT_FOUND', `Task "${taskId}" not found`)
-    return { ok: true, task }
+    const annotated = task.status === 'running' && Number.isInteger(task.holderPid) && task.holderPid > 0
+      ? { ...task, holderAlive: checkPidAlive(task.holderPid) }
+      : task
+    return { ok: true, task: annotated }
   }
 
   async listTasks(limit = 20) {
-    return { ok: true, tasks: await this.store.listTasks(limit) }
+    const rows = await this.store.listTasks(limit)
+    const tasks = rows.map(t => (
+      t.status === 'running' && Number.isInteger(t.holderPid) && t.holderPid > 0
+        ? { ...t, holderAlive: checkPidAlive(t.holderPid) }
+        : t
+    ))
+    return { ok: true, tasks }
+  }
+
+  /**
+   * Resume a queued or dead-holder running external task safely via one-shot runner reentry.
+   */
+  async resumeStalledTask(taskId, { dryRun = false, executeInline = false } = {}) {
+    const task = await this.store.getTask(taskId)
+    if (!task) throw makeError('TASK_NOT_FOUND', `Task "${taskId}" not found`)
+    if (task.status === 'succeeded' || task.status === 'failed') {
+      return { ok: task.status === 'succeeded', alreadyFinished: true, taskId, task }
+    }
+    if (task.status === 'running' && Number.isInteger(task.holderPid) && task.holderPid > 0 && checkPidAlive(task.holderPid)) {
+      throw makeError('TASK_ALREADY_RUNNING', `Task "${taskId}" is still actively running under PID ${task.holderPid}.`)
+    }
+    if (dryRun) {
+      return {
+        ok: true,
+        dryRun: true,
+        taskId,
+        kind: task.kind,
+        instanceId: task.instanceId ?? null,
+        previousHolderPid: task.holderPid ?? null,
+        message: `[dry-run] Would resume task ${taskId} (${task.kind}) via one-shot runner reentry.`,
+      }
+    }
+    if (executeInline) {
+      const { executeOneShotTask } = await import('./runner.mjs')
+      return executeOneShotTask({ taskId, manager: this, delayMs: 0, dryRun: false })
+    }
+    const dispatched = this.dispatchQueuedTask(taskId, { delayMs: 250 })
+    return {
+      ok: dispatched.dispatched,
+      taskId,
+      kind: task.kind,
+      instanceId: task.instanceId ?? null,
+      dispatched: dispatched.dispatched,
+      runnerPid: dispatched.runnerPid,
+    }
   }
 
   async readLogs({ limit = 100, instanceId = null, category = null } = {}) {
@@ -3957,6 +4068,32 @@ export class GatewayManager {
 }
 
 function defaultSpawnDetachedRunner(runnerPath, args, opts = {}) {
+  // F1: On Windows, double-fork via `--reparent` so the intermediate process exits immediately
+  // and the real detached `runner.mjs` grandchild has a dead ParentProcessId, completely severing
+  // it from the DSH host's process tree before any stop/restart runs.
+  if (process.platform === 'win32') {
+    try {
+      const res = spawnSync(process.execPath, [runnerPath, '--reparent', ...args], {
+        cwd: opts.cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        timeout: 5000,
+      })
+      if (!res.error && res.status === 0) {
+        const parsedPid = Number(String(res.stdout ?? '').trim())
+        return { pid: Number.isInteger(parsedPid) && parsedPid > 0 ? parsedPid : null }
+      }
+    } catch {}
+    const fallback = spawn(process.execPath, [runnerPath, '--reparent', ...args], {
+      cwd: opts.cwd,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    fallback.unref()
+    return { pid: fallback.pid ?? null }
+  }
   const child = spawn(process.execPath, [runnerPath, ...args], {
     cwd: opts.cwd,
     detached: true,

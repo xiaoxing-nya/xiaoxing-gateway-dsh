@@ -83,7 +83,7 @@ Commands:
   backup create [--reason <text>]           Create scoped config backup (excludes user data)
   backup list                               List available snapshots
   backup restore <snapshotId>               Restore scoped config snapshot (preserves user data)
-  task list | task status <taskId>          Inspect persisted one-shot external tasks
+  task list | task status|resume <taskId>   Inspect or resume persisted one-shot external tasks
   logs [--limit <n>]                        Print redacted audit events
 `
 
@@ -484,6 +484,9 @@ export async function runCliCommand(argv, options = {}) {
         } else if (sub === 'status') {
           if (!arg3) throw new Error('Usage: task status <taskId>')
           data = await manager.getTask(arg3)
+        } else if (sub === 'resume') {
+          if (!arg3) throw new Error('Usage: task resume <taskId> [--dry-run]')
+          data = await manager.resumeStalledTask(arg3, { dryRun: flags.dryRun, executeInline: true })
         } else {
           throw new Error(`Unknown task subcommand: ${sub}`)
         }

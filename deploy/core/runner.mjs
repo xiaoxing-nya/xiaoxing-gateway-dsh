@@ -15,8 +15,9 @@
  * @module deploy/core/runner
  */
 
+import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isPidAlive } from './fs-atomic.mjs'
 import { GatewayManager, verifyGatewayEvidence } from './manager.mjs'
 import { safeErrorMessage } from './redact.mjs'
@@ -866,7 +867,24 @@ function parseRunnerArgs(argv) {
 
 const isMain = Boolean(process.argv[1]) && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
 if (isMain) {
-  const opts = parseRunnerArgs(process.argv.slice(2))
+  const rawArgs = process.argv.slice(2)
+  // F1: On Windows, `--reparent` acts as a fast intermediate trampoline that spawns the real
+  // detached runner and immediately exits so the grandchild runner's parent PID is dead and
+  // completely severed from the DSH host's process tree.
+  const reparentIdx = rawArgs.indexOf('--reparent')
+  if (reparentIdx >= 0) {
+    const forwarded = rawArgs.filter((_, idx) => idx !== reparentIdx)
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...forwarded], {
+      cwd: process.cwd(),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.unref()
+    if (child.pid) process.stdout.write(`${child.pid}\n`)
+    process.exit(0)
+  }
+  const opts = parseRunnerArgs(rawArgs)
   if (!opts.taskId) {
     console.error('Usage: runner.mjs --task <taskId> [--state-dir <dir>] [--delay-ms <ms>] [--dry-run]')
     process.exit(2)

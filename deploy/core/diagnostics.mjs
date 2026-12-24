@@ -16,7 +16,7 @@
 
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { readJsonSafe } from './fs-atomic.mjs'
+import { isPidAlive, readJsonSafe } from './fs-atomic.mjs'
 import { sanitizeValue } from './redact.mjs'
 import { REQUIRED_NODE_ENGINE, checkDshCompatibility, checkNodeCompatibility, parseSemver } from './release.mjs'
 import { detectInterruptedTransactions } from './transactions.mjs'
@@ -193,6 +193,33 @@ export async function runDiagnostics(context) {
         detail: `Profile "${profile.name}" directory exists.`,
         params: { profile: profile.name },
       })
+      // Detect legacy/broken custom Web profiles initialized only with @deepseek-ai/dsh-base (missing @deepseek-ai/dsh-web-app).
+      if (instance?.mode === 'web') {
+        const pkgRead = await readJsonSafe(join(profile.profileDir, 'package.json'))
+        if (pkgRead.exists && !pkgRead.error && pkgRead.value && typeof pkgRead.value === 'object') {
+          const deps = pkgRead.value.dependencies && typeof pkgRead.value.dependencies === 'object' ? pkgRead.value.dependencies : {}
+          const bundles = Array.isArray(pkgRead.value.dsh?.profile?.bundles) ? pkgRead.value.dsh.profile.bundles : []
+          const hasBase = Object.hasOwn(deps, '@deepseek-ai/dsh-base') || bundles.includes('@deepseek-ai/dsh-base')
+          const hasWebApp = Object.hasOwn(deps, '@deepseek-ai/dsh-web-app') || bundles.includes('@deepseek-ai/dsh-web-app')
+          if (hasBase && !hasWebApp) {
+            findings.push({
+              id: 'DIAG_WEB_PROFILE_MISSING_WEB_APP',
+              category: 'runtime',
+              severity: 'error',
+              title: `Web profile "${profile.name}" is missing @deepseek-ai/dsh-web-app`,
+              evidence: { profileId: profile.id, profileName: profile.name, profileDir: profile.profileDir, bundles },
+              impact: 'DSH Web will start without an HTTP listener and fail health checks (unresponsive / START_TIMEOUT).',
+              recommendation: `Install @deepseek-ai/dsh-web-app into profile "${profile.name}" via official CLI (dsh plugin add --profile ${profile.name} @deepseek-ai/dsh-web-app) or run the matched CLI repair.`,
+              autoFixable: true,
+              cliOnly: true,
+              requiresPrivilege: false,
+              requiresRestart: true,
+              recoveryConditions: 'Valid DSH CLI executable and network/offline registry access to install @deepseek-ai/dsh-web-app.',
+              repairActionId: 'repair_web_profile_template',
+            })
+          }
+        }
+      }
     }
   }
 
@@ -468,6 +495,52 @@ export async function runDiagnostics(context) {
     params: { interrupted: interrupted.length },
   })
 
+  // 5b. Stalled one-shot external tasks whose runner/holder PID has already exited (Windows acceptance F1)
+  const stalledTasks = []
+  try {
+    const recentTasks = await store.listTasks(30)
+    for (const task of recentTasks) {
+      if (instance?.id && task.instanceId && task.instanceId !== instance.id) continue
+      if (task.status !== 'running') continue
+      if (!Number.isInteger(task.holderPid) || task.holderPid <= 0) continue
+      if (!isPidAlive(task.holderPid)) {
+        stalledTasks.push(task)
+        findings.push({
+          id: `DIAG_STALLED_TASK:${task.taskId}`,
+          category: 'task',
+          severity: 'error',
+          title: `External task "${task.taskId}" (${task.kind}) is stuck in running state after holder PID ${task.holderPid} exited`,
+          evidence: {
+            taskId: task.taskId,
+            kind: task.kind,
+            instanceId: task.instanceId ?? null,
+            holderPid: task.holderPid,
+            startedAt: task.startedAt ?? null,
+          },
+          impact: 'The one-shot external runner exited before settling this task, leaving the operation incomplete.',
+          recommendation: `Resume task "${task.taskId}" via safe reentry (\`xiaoxing task resume ${task.taskId}\` or \`xiaoxing doctor repair recover_task:${task.taskId} --yes\`).`,
+          autoFixable: true,
+          cliOnly: false,
+          requiresPrivilege: false,
+          requiresRestart: task.kind === 'restart_instance' || task.kind === 'gateway_self_update',
+          recoveryConditions: 'Previous runner holder PID is no longer alive; runner reentry will inspect live disk/process state safely.',
+          repairActionId: `recover_task:${task.taskId}`,
+          nextCommand: `xiaoxing task resume ${task.taskId}${instance?.id ? ` --instance ${instance.id}` : ''}`,
+        })
+      }
+    }
+  } catch {}
+  checks.push({
+    id: 'CHECK_EXTERNAL_TASKS',
+    category: 'task',
+    status: stalledTasks.length > 0 ? 'fail' : 'pass',
+    title: 'One-shot external tasks',
+    detail: stalledTasks.length > 0
+      ? `${stalledTasks.length} running external task(s) lost their holder process and require recovery.`
+      : 'No stalled external tasks found.',
+    params: { stalled: stalledTasks.length },
+  })
+
   // 6. Command anomalies
   if (commandState) {
     if (!commandState.nativeAvailable) {
@@ -673,6 +746,7 @@ export function buildRedactedDiagnosticReport(reportData, options = {}) {
     ...reportData,
   }, {
     redactPaths: options.redactPaths ?? [],
+    redactUserPaths: options.redactUserPaths === true,
   })
 }
 function defaultNextCommandForFinding(finding, instanceId) {

@@ -15,6 +15,60 @@
 
 import { isPidAlive } from './fs-atomic.mjs'
 
+const SHELL_WRAPPER_EXECUTABLES = new Set([
+  'cmd', 'cmd.exe',
+  'powershell', 'powershell.exe',
+  'pwsh', 'pwsh.exe',
+  'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'csh', 'tcsh',
+  'conhost', 'conhost.exe',
+  'schtasks', 'schtasks.exe',
+  'wscript', 'wscript.exe',
+  'cscript', 'cscript.exe',
+  'wt', 'wt.exe',
+  'windowsterminal', 'windowsterminal.exe',
+  'openconsole', 'openconsole.exe',
+  'tmux', 'screen',
+])
+
+const WEB_HOST_EXECUTABLES = new Set([
+  'node', 'node.exe', 'nodejs',
+  'dsh', 'dsh.exe', 'dsh.cmd',
+  'bun', 'bun.exe',
+  'deno', 'deno.exe',
+])
+
+function extractCommandFirstToken(commandLine) {
+  const trimmed = String(commandLine ?? '').trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const q = trimmed[0]
+    const end = trimmed.indexOf(q, 1)
+    return end > 1 ? trimmed.slice(1, end) : trimmed.slice(1)
+  }
+  return trimmed.split(/\s+/u)[0] ?? ''
+}
+
+function executableBasename(pathText) {
+  const norm = String(pathText ?? '').replace(/\\/gu, '/').trim().toLowerCase()
+  if (!norm) return ''
+  const idx = norm.lastIndexOf('/')
+  return idx >= 0 ? norm.slice(idx + 1) : norm
+}
+
+/**
+ * Return true when an executable path or command line represents an interactive/automation
+ * shell or script wrapper that must never be attributed to or terminated as a DSH host.
+ * @param {string} [executablePath]
+ * @param {string} [commandLine]
+ */
+export function isShellWrapperProcess(executablePath = '', commandLine = '') {
+  const exeBase = executableBasename(executablePath)
+  if (exeBase && SHELL_WRAPPER_EXECUTABLES.has(exeBase)) return true
+  const cmdFirstBase = executableBasename(extractCommandFirstToken(commandLine))
+  if (cmdFirstBase && SHELL_WRAPPER_EXECUTABLES.has(cmdFirstBase)) return true
+  return false
+}
+
 export const HEALTH_STATES = Object.freeze([
   'starting',
   'healthy',
@@ -108,10 +162,10 @@ export async function probeHttpEndpoint(url, timeoutMs = 2500) {
  * (so we never confuse a recycled PID or kill an unrelated process).
  *
  * @param {{ pid: number, commandLine?: string, executablePath?: string }} procInfo
- * @param {{ instance: object, installation?: object, profile?: object }} context
+ * @param {{ instance: object, installation?: object, profile?: object, strictDiscovery?: boolean }} context
  * @returns {{ owned: boolean, reason: string }}
  */
-export function verifyProcessOwnership(procInfo, { instance, installation, profile }) {
+export function verifyProcessOwnership(procInfo, { instance, installation, profile, strictDiscovery = false }) {
   if (!procInfo || !Number.isInteger(procInfo.pid) || procInfo.pid <= 0) {
     return { owned: false, reason: 'No valid PID recorded.' }
   }
@@ -124,10 +178,28 @@ export function verifyProcessOwnership(procInfo, { instance, installation, profi
     return { owned: false, reason: 'Process command line/executable could not be inspected; refusing to assume ownership.' }
   }
 
+  // Never claim or terminate shell wrappers (pwsh, powershell, cmd, bash, sh, etc.) or gateway manager scripts,
+  // even when their command strings mention `dsh --profile <name>` (Windows acceptance F2).
+  const exeBase = executableBasename(exe)
+  const cmdFirstBase = executableBasename(extractCommandFirstToken(cmd))
+  const effectiveBase = exeBase || cmdFirstBase
+  if (isShellWrapperProcess(exe, cmd)) {
+    return {
+      owned: false,
+      reason: `PID ${procInfo.pid} is a shell/wrapper process (${effectiveBase || 'shell'}); refusing to claim or terminate it as instance "${instance.id}".`,
+    }
+  }
+  if (/(?:^|[\s/"'])(?:xiaoxing\.(?:ps1|sh)|install\.(?:ps1|sh)|deploy\/core\/(?:cli|runner)\.mjs)(?:[\s"']|$)/iu.test(cmd)) {
+    return {
+      owned: false,
+      reason: `PID ${procInfo.pid} is a Xiaoxing CLI/runner process; refusing to claim it as DSH instance "${instance.id}".`,
+    }
+  }
+
   const expectedExe = normalizePathText(installation?.executablePath)
+  const expectedExeBase = executableBasename(expectedExe)
   const expectedInstallDir = normalizePathText(installation?.installDir)
   const expectedProfile = String(profile?.name ?? '').toLowerCase()
-  const expectedHint = normalizePathText(instance?.runtimeMeta?.lastCommandHint)
   const expectedPort = instance?.mode === 'web' && Number.isInteger(instance?.launchConfig?.port) ? instance.launchConfig.port : null
 
   if (expectedPort) {
@@ -136,6 +208,23 @@ export function verifyProcessOwnership(procInfo, { instance, installation, profi
       return {
         owned: false,
         reason: `PID ${procInfo.pid} targets port ${portMatch[1]} instead of instance "${instance.id}" port ${expectedPort}.`,
+      }
+    }
+    if (strictDiscovery && (!portMatch || Number(portMatch[1]) !== expectedPort)) {
+      return {
+        owned: false,
+        reason: `Discovered PID ${procInfo.pid} does not declare expected port ${expectedPort} for Web instance "${instance.id}".`,
+      }
+    }
+  }
+
+  if (instance.mode === 'web' && effectiveBase) {
+    const exeAllowed = WEB_HOST_EXECUTABLES.has(effectiveBase)
+      || (Boolean(expectedExeBase) && effectiveBase === expectedExeBase)
+    if (!exeAllowed) {
+      return {
+        owned: false,
+        reason: `PID ${procInfo.pid} executable (${effectiveBase}) is neither Node.js nor the registered DSH executable for Web instance "${instance.id}".`,
       }
     }
   }
@@ -160,13 +249,23 @@ export function verifyProcessOwnership(procInfo, { instance, installation, profi
   if (instance.mode === 'web' && expectedInstallDir && combined.includes(expectedInstallDir) && (matchesProfileToken || (!cmd.includes('--profile') && matchesProfileLoose))) {
     return { owned: true, reason: 'Process runs inside registered Web installation directory for this profile.' }
   }
-  if (expectedHint && combined.includes(expectedHint)) {
-    return { owned: true, reason: 'Process command line matches recorded instance launch signature.' }
-  }
   if (instance.mode === 'desktop' && (combined.includes('deepseek harness') || combined.includes('dsh-desktop'))) {
     return { owned: true, reason: 'Process matches DeepSeek Harness Desktop identity.' }
   }
-  if (instance.mode === 'web' && (combined.includes('@deepseek-ai/dsh') || /(?:^|[\s/"'])dsh(?:\.cmd|\.exe|\.js)?(?:[\s"']|$)/iu.test(combined)) && expectedProfile && matchesProfileToken) {
+  // Fallback for genuine DSH CLI invocations (e.g. PATH-resolved `dsh --profile <name>` on macOS/Linux)
+  // when verifying a recorded PID (never during broad process discovery when `installDir` is known).
+  // Shell wrappers, non-Node/non-DSH executables, wrong ports, and inline eval scripts are already blocked above.
+  const isInlineEval = /(?:^|\s)(?:-e|--eval|-p|--print)(?:\s|$)/iu.test(cmd)
+  const directDshBinary = effectiveBase === 'dsh' || effectiveBase === 'dsh.exe'
+  const dshNodeEntry = (effectiveBase === 'node' || effectiveBase === 'node.exe' || effectiveBase === 'nodejs') && combined.includes('@deepseek-ai/dsh')
+  if (
+    instance.mode === 'web'
+    && (!strictDiscovery || !expectedInstallDir)
+    && !isInlineEval
+    && (directDshBinary || dshNodeEntry)
+    && expectedProfile
+    && matchesProfileToken
+  ) {
     return { owned: true, reason: 'Process matches DSH Web CLI invocation for this profile.' }
   }
   return {

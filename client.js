@@ -106,8 +106,18 @@ window.__ModuleLoader__.load({
       'autostart.manager.xdg-autostart': 'XDG Autostart',
       'task.status.queued': 'Queued',
       'task.status.running': 'Running',
+      'task.status.stalled': 'Interrupted (runner exited)',
       'task.status.succeeded': 'Succeeded',
       'task.status.failed': 'Failed',
+      'task.kind.restart_instance': 'Restart instance',
+      'task.kind.stop_instance': 'Stop instance',
+      'task.kind.gateway_self_update': 'Gateway self-update',
+      'task.kind.repair_action': 'Safe repair',
+      'action.restart': 'Restart',
+      'action.stop': 'Stop',
+      'overview.preview.restart': 'Restarting hands off to the OS service manager or one-shot external runner. This page will briefly disconnect and can query the task result after reconnecting.',
+      'overview.preview.stop_web': 'Stopping the current Web instance disconnects this browser page immediately. Start it again with xiaoxing.ps1 / xiaoxing.sh start.',
+      'overview.preview.stop_desktop': 'Stopping the current Desktop instance will close the Desktop host.',
       'overview.instance': 'Current instance',
       'overview.mode': 'Mode',
       'overview.profile': 'Profile',
@@ -139,6 +149,9 @@ window.__ModuleLoader__.load({
       'task.verify.preview': 'Preview',
       'task.verify.stopped': 'Stopped',
       'task.outcome.succeeded': 'Succeeded',
+      'task.outcome.restart_succeeded': 'Restart succeeded',
+      'task.outcome.update_succeeded': 'Update succeeded',
+      'task.outcome.repair_succeeded': 'Repair succeeded',
       'task.outcome.rolled_back_recovered': 'Failed (recovered previous version)',
       'task.outcome.recovery_failed': 'Failed (recovery failed)',
       'task.outcome.no_recovery_point': 'Failed (no recovery point)',
@@ -156,6 +169,32 @@ window.__ModuleLoader__.load({
       'overview.refreshTasks': 'Refresh task status',
       'overview.events': 'Recent events',
       'overview.noEvents': 'No recent events recorded.',
+      'event.category.lifecycle': 'Lifecycle',
+      'event.category.task': 'Task',
+      'event.category.plugin': 'Plugin',
+      'event.category.autostart': 'Autostart',
+      'event.category.setup': 'Setup',
+      'event.category.dsh': 'Host DSH',
+      'event.category.backup': 'Snapshot',
+      'event.category.transaction': 'Transaction',
+      'event.category.diagnostics': 'Diagnostics',
+      'event.msg.start': 'Started instance "{instanceId}"{detail}.',
+      'event.msg.stop': 'User stopped instance "{instanceId}".',
+      'event.msg.maintenance_stop': 'Maintenance-stopped instance "{instanceId}" (preserving desired state).',
+      'event.msg.restart': 'Restarted instance "{instanceId}"{detail}.',
+      'event.msg.queue_task': 'Queued one-shot external task {taskId} ({kind}).',
+      'event.msg.finish_task': 'One-shot task {taskId} finished ({status}).',
+      'event.msg.error_task': 'One-shot task {taskId} failed: {detail}',
+      'event.msg.autostart_enable': 'Enabled OS autostart for "{instanceId}".',
+      'event.msg.autostart_disable': 'Disabled OS autostart for "{instanceId}".',
+      'event.msg.plugin_install': 'Installed Xiaoxing plugin {detail}.',
+      'event.msg.plugin_update': 'Updated Xiaoxing plugin {detail}.',
+      'event.msg.plugin_rollback': 'Rolled back Xiaoxing plugin {detail}.',
+      'event.msg.plugin_uninstall': 'Uninstalled Xiaoxing plugin {detail}.',
+      'event.msg.setup': 'Completed initial setup for "{instanceId}".',
+      'event.msg.backup': 'Created configuration snapshot {detail}.',
+      'event.msg.dsh_upgrade': 'Upgraded host DSH for "{instanceId}"{detail}.',
+      'event.msg.dsh_rollback': 'Rolled back host DSH for "{instanceId}"{detail}.',
       'plugins.title': 'Xiaoxing suite plugins',
       'plugins.note': 'Only @xiaoxing/* packages are managed here. Non-Xiaoxing plugins remain under DSH native Plugins.',
       'plugins.nonXiaoxingCount': 'Non-Xiaoxing bundles in this profile (not managed here):',
@@ -186,6 +225,7 @@ window.__ModuleLoader__.load({
       'plugins.rolledBack': '{name} rolled back.',
       'plugins.uninstalled': '{name} uninstalled.',
       'plugins.selfUpdateDispatched': 'Gateway self-update handed off to external task {taskId}.',
+      'plugins.selfUpdatePreview': 'Updating or rolling back @xiaoxing/gateway will hand off to a one-shot external task and briefly restart this instance.',
       'plugins.empty': 'No @xiaoxing/* bundles found in this profile.',
       'commands.title': 'Gateway-managed slash commands',
       'commands.filterPlugin': 'Source plugin',
@@ -240,6 +280,7 @@ window.__ModuleLoader__.load({
       'diag.checkTitle.CHECK_SUITE_PLUGINS': 'Installed plugins & engines.dsh',
       'diag.checkTitle.CHECK_COMMAND_CONFIG': 'Managed commands & conflicts',
       'diag.checkTitle.CHECK_TRANSACTIONS': 'Update transaction journal',
+      'diag.checkTitle.CHECK_EXTERNAL_TASKS': 'One-shot external tasks',
       'diag.checkTitle.CHECK_AUTOSTART': 'OS autostart registration',
       'diag.checkTitle.CHECK_MULTI_INSTANCE': 'Profile & port isolation',
       'diag.checkTitle.CHECK_COMMAND_SHADOWS_ORPHANS': 'Agent shadows & preserved overrides',
@@ -259,6 +300,8 @@ window.__ModuleLoader__.load({
       'diag.checkDetail.CHECK_COMMAND_CONFIG.fail': 'Command configuration JSON is corrupted or unreadable.',
       'diag.checkDetail.CHECK_TRANSACTIONS.pass': 'No interrupted update transactions found.',
       'diag.checkDetail.CHECK_TRANSACTIONS.fail': '{interrupted} interrupted transaction(s) require recovery.',
+      'diag.checkDetail.CHECK_EXTERNAL_TASKS.pass': 'No stalled external tasks found.',
+      'diag.checkDetail.CHECK_EXTERNAL_TASKS.fail': '{stalled} running external task(s) lost their holder process and require recovery.',
       'diag.checkDetail.CHECK_AUTOSTART.enabled': 'Configured ({manager}).',
       'diag.checkDetail.CHECK_AUTOSTART.disabled': 'Disabled (manual launch).',
       'diag.checkDetail.CHECK_MULTI_INSTANCE.pass': 'No profile or listener port conflicts ({instanceCount} instance(s)).',
@@ -317,6 +360,28 @@ window.__ModuleLoader__.load({
       'settings.allowPartialAliases': 'Allow primary activation when only an alias conflicts',
       'settings.showImDisclaimer': 'Show third-party IM interception notice',
       'settings.saved': 'Settings saved.',
+      'err.cmd.command_name_empty': 'Command name cannot be empty and must not start with "/".',
+      'err.cmd.command_name_leading_slash': 'Command name "{value}" must not include a leading "/".',
+      'err.cmd.command_name_whitespace': 'Command name "{value}" cannot contain whitespace or prefilled arguments.',
+      'err.cmd.command_name_too_long': 'Command name "{value}" exceeds the maximum length ({max} characters).',
+      'err.cmd.command_name_invalid_chars': 'Command name "{value}" is invalid: must start with a lowercase ASCII letter and contain only lowercase letters, digits, "_" or "-".',
+      'err.cmd.alias_empty': 'Alias cannot be empty and must not start with "/".',
+      'err.cmd.alias_leading_slash': 'Alias "{value}" must not include a leading "/".',
+      'err.cmd.alias_whitespace': 'Alias "{value}" cannot contain whitespace or prefilled arguments.',
+      'err.cmd.alias_too_long': 'Alias "{value}" exceeds the maximum length ({max} characters).',
+      'err.cmd.alias_invalid_chars': 'Alias "{value}" is invalid: must start with a lowercase ASCII letter and contain only lowercase letters, digits, "_" or "-".',
+      'err.cmd.aliases_not_array': 'Aliases must be a list of pure command names.',
+      'err.cmd.aliases_too_many': 'Too many aliases ({count}): at most {max} aliases are allowed.',
+      'err.cmd.alias_duplicates_primary': 'Alias "{value}" duplicates the command\'s own primary name.',
+      'err.cmd.alias_duplicate': 'Duplicate alias "{value}".',
+      'err.cmd.name_conflict': 'Command name "/{name}" conflicts with an existing command.',
+      'err.code.HOST_MUTATION_FORBIDDEN': 'DSH host version installation, upgrade, rollback, and uninstall are available only in the standalone CLI script.',
+      'err.code.MULTI_INSTANCE_FORBIDDEN': 'The web panel manages only the current running instance; use the standalone CLI script for multi-instance operations.',
+      'err.code.NON_XIAOXING_PLUGIN_FORBIDDEN': 'Only @xiaoxing/* plugins are managed here.',
+      'err.code.MANAGER_UNAVAILABLE': 'Standalone manager is not initialized or registered for this instance.',
+      'err.code.PRIVILEGE_REQUIRED': 'This operation requires elevated Administrator/root privileges.',
+      'err.code.SERVICE_WRAPPER_REQUIRED': 'Windows boot services require a Win32 SCM service wrapper (XIAOXING_WINDOWS_SERVICE_WRAPPER). Use user login autostart instead.',
+      'err.code.CONFIRMATION_REQUIRED': 'Explicit confirmation is required before running this operation.',
     }
 
     const ZH = {
@@ -377,8 +442,18 @@ window.__ModuleLoader__.load({
       'autostart.manager.xdg-autostart': 'XDG 桌面自启',
       'task.status.queued': '排队中',
       'task.status.running': '执行中',
+      'task.status.stalled': '执行中断（进程已退出）',
       'task.status.succeeded': '已完成',
       'task.status.failed': '失败',
+      'task.kind.restart_instance': '重启实例',
+      'task.kind.stop_instance': '停止实例',
+      'task.kind.gateway_self_update': '网关自更新',
+      'task.kind.repair_action': '安全修复',
+      'action.restart': '重启',
+      'action.stop': '停止',
+      'overview.preview.restart': '重启将交由系统服务管理器或一次性外部执行器完成。本页面会短暂断开，重连后可查看任务结果。',
+      'overview.preview.stop_web': '停止当前 Web 实例会立即断开本浏览器页面。后续请通过独立脚本 xiaoxing.ps1 / xiaoxing.sh start 重新启动。',
+      'overview.preview.stop_desktop': '停止当前桌面端实例将关闭 DeepSeek Harness 桌面端宿主进程。',
       'overview.instance': '当前实例',
       'overview.mode': '部署形态',
       'overview.profile': 'Profile',
@@ -409,7 +484,10 @@ window.__ModuleLoader__.load({
       'task.verify.failed': '失败',
       'task.verify.preview': '仅预览',
       'task.verify.stopped': '已停止',
-      'task.outcome.succeeded': '更新成功',
+      'task.outcome.succeeded': '执行成功',
+      'task.outcome.restart_succeeded': '重启成功',
+      'task.outcome.update_succeeded': '更新成功',
+      'task.outcome.repair_succeeded': '修复成功',
       'task.outcome.rolled_back_recovered': '更新失败，已自动恢复旧版',
       'task.outcome.recovery_failed': '更新失败，恢复失败',
       'task.outcome.no_recovery_point': '无恢复点，需人工处理',
@@ -427,6 +505,32 @@ window.__ModuleLoader__.load({
       'overview.refreshTasks': '查询任务状态',
       'overview.events': '最近事件',
       'overview.noEvents': '暂无最近事件记录。',
+      'event.category.lifecycle': '生命周期',
+      'event.category.task': '外部任务',
+      'event.category.plugin': '插件',
+      'event.category.autostart': '自启动',
+      'event.category.setup': '初始化',
+      'event.category.dsh': 'DSH 宿主',
+      'event.category.backup': '配置快照',
+      'event.category.transaction': '事务',
+      'event.category.diagnostics': '诊断',
+      'event.msg.start': '已启动实例「{instanceId}」{detail}。',
+      'event.msg.stop': '用户已停止实例「{instanceId}」。',
+      'event.msg.maintenance_stop': '已对实例「{instanceId}」执行维护停机（保留原运行意愿）。',
+      'event.msg.restart': '已重启实例「{instanceId}」{detail}。',
+      'event.msg.queue_task': '已排队一次性外部任务 {taskId}（{kind}）。',
+      'event.msg.finish_task': '一次性外部任务 {taskId} 已结束（{status}）。',
+      'event.msg.error_task': '一次性外部任务 {taskId} 执行异常：{detail}',
+      'event.msg.autostart_enable': '已为实例「{instanceId}」启用系统自启动。',
+      'event.msg.autostart_disable': '已为实例「{instanceId}」停用系统自启动。',
+      'event.msg.plugin_install': '已安装小星插件 {detail}。',
+      'event.msg.plugin_update': '已更新小星插件 {detail}。',
+      'event.msg.plugin_rollback': '已回退小星插件 {detail}。',
+      'event.msg.plugin_uninstall': '已卸载小星插件 {detail}。',
+      'event.msg.setup': '已完成实例「{instanceId}」初始化配置。',
+      'event.msg.backup': '已创建配置快照 {detail}。',
+      'event.msg.dsh_upgrade': '已升级实例「{instanceId}」的 DSH 宿主{detail}。',
+      'event.msg.dsh_rollback': '已回退实例「{instanceId}」的 DSH 宿主{detail}。',
       'plugins.title': '小星系列插件管理',
       'plugins.note': '仅管理 @xiaoxing/* 插件；非小星插件不在此接管，请前往 DSH 原生插件页管理。',
       'plugins.nonXiaoxingCount': '本 Profile 中的非小星插件数量（未接管）：',
@@ -457,6 +561,7 @@ window.__ModuleLoader__.load({
       'plugins.rolledBack': '已回退 {name}。',
       'plugins.uninstalled': '已卸载 {name}。',
       'plugins.selfUpdateDispatched': '网关自更新已交由外部任务 {taskId} 执行。',
+      'plugins.selfUpdatePreview': '更新或回退 @xiaoxing/gateway 将交由一次性外部任务执行，期间当前实例会短暂重启并断开连接。',
       'plugins.empty': '当前 Profile 尚未安装 @xiaoxing/* 插件。',
       'commands.title': '网关托管命令',
       'commands.filterPlugin': '来源插件',
@@ -511,6 +616,7 @@ window.__ModuleLoader__.load({
       'diag.checkTitle.CHECK_SUITE_PLUGINS': '已装插件与 engines.dsh 兼容性',
       'diag.checkTitle.CHECK_COMMAND_CONFIG': '托管命令与冲突检查',
       'diag.checkTitle.CHECK_TRANSACTIONS': '更新事务日志',
+      'diag.checkTitle.CHECK_EXTERNAL_TASKS': '一次性外部任务',
       'diag.checkTitle.CHECK_AUTOSTART': '系统自启动注册',
       'diag.checkTitle.CHECK_MULTI_INSTANCE': 'Profile 与监听端口隔离',
       'diag.checkTitle.CHECK_COMMAND_SHADOWS_ORPHANS': 'Agent 局部遮蔽与遗留配置',
@@ -530,6 +636,8 @@ window.__ModuleLoader__.load({
       'diag.checkDetail.CHECK_COMMAND_CONFIG.fail': '命令配置文件 JSON 已损坏或不可读。',
       'diag.checkDetail.CHECK_TRANSACTIONS.pass': '无异常中断的更新事务。',
       'diag.checkDetail.CHECK_TRANSACTIONS.fail': '发现 {interrupted} 个异常中断的事务，待恢复。',
+      'diag.checkDetail.CHECK_EXTERNAL_TASKS.pass': '无异常卡滞的外部任务。',
+      'diag.checkDetail.CHECK_EXTERNAL_TASKS.fail': '发现 {stalled} 个外部任务执行进程已退出，需恢复处理。',
       'diag.checkDetail.CHECK_AUTOSTART.enabled': '已配置（{manager}）。',
       'diag.checkDetail.CHECK_AUTOSTART.disabled': '未启用（手动启动）。',
       'diag.checkDetail.CHECK_MULTI_INSTANCE.pass': '无 Profile 或监听端口冲突（共 {instanceCount} 个实例）。',
@@ -588,6 +696,28 @@ window.__ModuleLoader__.load({
       'settings.allowPartialAliases': '仅别名冲突时允许主命令先正常生效',
       'settings.showImDisclaimer': '在命令页显示第三方 IM 本地拦截提示',
       'settings.saved': '设置已保存。',
+      'err.cmd.command_name_empty': '命令名不能为空，且不要包含前导 "/"。',
+      'err.cmd.command_name_leading_slash': '命令名「{value}」不应包含前导 "/"，请直接输入名称。',
+      'err.cmd.command_name_whitespace': '命令名「{value}」不能包含空格或预填参数。',
+      'err.cmd.command_name_too_long': '命令名「{value}」超出最大长度限制（最多 {max} 个字符）。',
+      'err.cmd.command_name_invalid_chars': '命令名「{value}」格式无效：须以小写英文字母开头，仅允许小写字母、数字、"_" 或 "-"。',
+      'err.cmd.alias_empty': '别名不能为空，且不要包含前导 "/"。',
+      'err.cmd.alias_leading_slash': '别名「{value}」不应包含前导 "/"，请直接输入名称。',
+      'err.cmd.alias_whitespace': '别名「{value}」不能包含空格或预填参数。',
+      'err.cmd.alias_too_long': '别名「{value}」超出最大长度限制（最多 {max} 个字符）。',
+      'err.cmd.alias_invalid_chars': '别名「{value}」格式无效：须以小写英文字母开头，仅允许小写字母、数字、"_" 或 "-"。',
+      'err.cmd.aliases_not_array': '别名必须是纯命令名列表。',
+      'err.cmd.aliases_too_many': '别名数量过多（{count} 个）：每条命令最多允许 {max} 个别名。',
+      'err.cmd.alias_duplicates_primary': '别名「{value}」与当前主命令名重复。',
+      'err.cmd.alias_duplicate': '存在重复别名「{value}」。',
+      'err.cmd.name_conflict': '命令名「/{name}」与现有命令冲突。',
+      'err.code.HOST_MUTATION_FORBIDDEN': 'DSH 宿主安装、升级、回退与卸载仅支持在独立部署脚本（CLI）中执行。',
+      'err.code.MULTI_INSTANCE_FORBIDDEN': '网页端仅管理当前运行实例；多实例操作请使用独立部署脚本。',
+      'err.code.NON_XIAOXING_PLUGIN_FORBIDDEN': '此处仅管理 @xiaoxing/* 系列插件。',
+      'err.code.MANAGER_UNAVAILABLE': '当前实例尚未初始化或接入独立管理器。',
+      'err.code.PRIVILEGE_REQUIRED': '此操作需要管理员/root 权限。',
+      'err.code.SERVICE_WRAPPER_REQUIRED': 'Windows 开机服务需要 Win32 SCM 服务包装器（XIAOXING_WINDOWS_SERVICE_WRAPPER）；建议改用“用户登录时”自启动。',
+      'err.code.CONFIRMATION_REQUIRED': '执行此操作前需要明确确认。',
     }
 
     const STYLES = `
@@ -698,6 +828,7 @@ window.__ModuleLoader__.load({
                 ok: false,
                 code: typeof res.error.code === 'string' ? res.error.code : 'REMOTE_ERROR',
                 message: messageOfError(res.error),
+                ...(res.error.details !== undefined ? { details: res.error.details } : {}),
               }
             }
             if (res.ok === true && Object.hasOwn(res, 'value') && res.value && typeof res.value === 'object') {
@@ -794,6 +925,9 @@ window.__ModuleLoader__.load({
         if (c?.id === 'CHECK_TRANSACTIONS') {
           return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_TRANSACTIONS.pass' : 'diag.checkDetail.CHECK_TRANSACTIONS.fail', p)
         }
+        if (c?.id === 'CHECK_EXTERNAL_TASKS') {
+          return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_EXTERNAL_TASKS.pass' : 'diag.checkDetail.CHECK_EXTERNAL_TASKS.fail', p)
+        }
         if (c?.id === 'CHECK_AUTOSTART') {
           return p.enabled
             ? tf('diag.checkDetail.CHECK_AUTOSTART.enabled', { manager: labelEnum('autostart.manager', p.managerKind) })
@@ -809,6 +943,99 @@ window.__ModuleLoader__.load({
           return tf(c.status === 'pass' ? 'diag.checkDetail.CHECK_SNAPSHOTS.pass' : 'diag.checkDetail.CHECK_SNAPSHOTS.info', p)
         }
         return c?.detail ?? ''
+      }
+      const formatTaskOutcome = tk => {
+        const outcome = tk?.result?.outcome
+        if (!outcome) return ''
+        if (outcome === 'succeeded') {
+          if (tk.kind === 'restart_instance') return t('task.outcome.restart_succeeded')
+          if (tk.kind === 'gateway_self_update') return t('task.outcome.update_succeeded')
+          if (tk.kind === 'repair_action') return t('task.outcome.repair_succeeded')
+        }
+        return labelEnum('task.outcome', outcome)
+      }
+      const formatRpcError = res => {
+        const details = res?.details
+        if (details && typeof details === 'object' && typeof details.reasonKey === 'string') {
+          const key = `err.cmd.${details.reasonKey}`
+          const translated = tf(key, details)
+          if (translated && translated !== key) return translated
+        }
+        if (res?.code === 'NAME_CONFLICT' && details?.conflict?.name) {
+          return tf('err.cmd.name_conflict', { name: details.conflict.name })
+        }
+        if (typeof res?.code === 'string') {
+          const key = `err.code.${res.code}`
+          const translated = t(key)
+          if (translated && translated !== key) return translated
+        }
+        return res?.message || t('task.status.failed')
+      }
+      const formatEventMessage = ev => {
+        if (!ev) return ''
+        const cat = String(ev.category ?? '')
+        const action = String(ev.action ?? '')
+        const msg = String(ev.message ?? '')
+        const instanceId = ev.instanceId || (/instance\s+"([^"]+)"/iu.exec(msg)?.[1] ?? '')
+        if (cat === 'lifecycle') {
+          if (action === 'start') {
+            const pidM = /pid=(\d+)/iu.exec(msg)
+            return tf('event.msg.start', { instanceId, detail: pidM ? ` (PID ${pidM[1]})` : '' })
+          }
+          if (action === 'stop') return tf('event.msg.stop', { instanceId })
+          if (action === 'maintenance_stop') return tf('event.msg.maintenance_stop', { instanceId })
+          if (action === 'restart') {
+            const pidM = /pid=(\d+)/iu.exec(msg)
+            return tf('event.msg.restart', { instanceId, detail: pidM ? ` (PID ${pidM[1]})` : '' })
+          }
+        }
+        if (cat === 'task') {
+          const taskM = /task\s+(task-[^\s(.]+)/iu.exec(msg)
+          const taskId = taskM?.[1] ?? ''
+          if (action.startsWith('queue:')) {
+            const kind = action.slice('queue:'.length)
+            return tf('event.msg.queue_task', { taskId, kind: labelEnum('task.kind', kind) })
+          }
+          if (action.startsWith('finish:')) {
+            const stM = /settled as\s+([a-z_]+)/iu.exec(msg)
+            return tf('event.msg.finish_task', { taskId, status: labelEnum('task.status', stM?.[1] ?? 'succeeded') })
+          }
+          if (action.startsWith('error:')) {
+            const detail = msg.replace(/^One-shot task\s+\S+\s+threw:\s*/iu, '')
+            return tf('event.msg.error_task', { taskId, detail })
+          }
+        }
+        if (cat === 'autostart') {
+          if (action === 'enable') return tf('event.msg.autostart_enable', { instanceId })
+          if (action === 'disable') return tf('event.msg.autostart_disable', { instanceId })
+        }
+        if (cat === 'plugin') {
+          const pkgM = /(@xiaoxing\/[a-z0-9._-]+)/iu.exec(msg)
+          const detail = pkgM?.[1] ?? msg
+          if (action === 'install') return tf('event.msg.plugin_install', { detail })
+          if (action === 'update') return tf('event.msg.plugin_update', { detail })
+          if (action === 'rollback') return tf('event.msg.plugin_rollback', { detail })
+          if (action === 'uninstall') return tf('event.msg.plugin_uninstall', { detail })
+        }
+        if (cat === 'setup') return tf('event.msg.setup', { instanceId })
+        if (cat === 'backup') {
+          const snapM = /(snap-[^\s.,)]+)/iu.exec(msg)
+          return tf('event.msg.backup', { detail: snapM?.[1] ?? '' })
+        }
+        if (cat === 'dsh') {
+          if (action === 'upgrade') return tf('event.msg.dsh_upgrade', { instanceId, detail: '' })
+          if (action === 'rollback') return tf('event.msg.dsh_rollback', { instanceId, detail: '' })
+        }
+        return msg
+      }
+      const formatDisruptionPreview = prev => {
+        const key = prev?.disruptionPreview?.reconnectNoteKey
+        if (key) {
+          const k = `overview.preview.${key}`
+          const tr = t(k)
+          if (tr && tr !== k) return tr
+        }
+        return prev?.disruptionPreview?.reconnectNote ?? ''
       }
 
       function GatewaySettingsSection() {
@@ -933,7 +1160,12 @@ window.__ModuleLoader__.load({
 
             h('div', { className: 'xxg-card' },
               h('div', { className: 'xxg-cardHead' },
-                h('h3', { className: 'xxg-cardTitle' }, overview.instance?.displayName ?? t('overview.instance')),
+                h('h3', { className: 'xxg-cardTitle' },
+                  overview.instance?.displayName ?? t('overview.instance'),
+                  overview.instance?.id && overview.instance.id !== overview.instance.displayName
+                    ? h('span', { className: 'xxg-pill xxg-mono', style: { marginLeft: '8px', fontWeight: 400 } }, overview.instance.id)
+                    : null,
+                ),
                 h('div', { className: 'xxg-actions' },
                   h('span', { className: pillClass(healthTone(st.healthState)) }, `${t('status.health')}: ${labelEnum('status.value', st.healthState)}`),
                   h('span', { className: pillClass('neutral') }, `${t('status.desired')}: ${labelEnum('status.value', st.desiredState)}`),
@@ -984,7 +1216,7 @@ window.__ModuleLoader__.load({
                     disabled: busy || !overview.standaloneManagerAvailable,
                     onClick: async () => {
                       const prev = await rpc('previewInstanceAction', { action: 'restart' })
-                      if (!prev.ok) setNotice({ tone: 'err', text: prev.message })
+                      if (!prev.ok) setNotice({ tone: 'err', text: formatRpcError(prev) })
                       else setPendingAction(prev)
                     },
                   }, t('overview.restart')),
@@ -994,7 +1226,7 @@ window.__ModuleLoader__.load({
                     disabled: busy || !overview.standaloneManagerAvailable,
                     onClick: async () => {
                       const prev = await rpc('previewInstanceAction', { action: 'stop' })
-                      if (!prev.ok) setNotice({ tone: 'err', text: prev.message })
+                      if (!prev.ok) setNotice({ tone: 'err', text: formatRpcError(prev) })
                       else setPendingAction(prev)
                     },
                   }, t('overview.stop')),
@@ -1002,7 +1234,7 @@ window.__ModuleLoader__.load({
               ),
               pendingAction
                 ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
-                  h('div', null, pendingAction.disruptionPreview?.reconnectNote ?? ''),
+                  h('div', null, formatDisruptionPreview(pendingAction)),
                   pendingAction.disruptionPreview?.activity?.canDetect && pendingAction.disruptionPreview.activity.busyCount > 0
                     ? h('div', { className: 'xxg-hint', style: { marginTop: '4px' } }, tf('overview.busyAgentsNotice', { count: pendingAction.disruptionPreview.activity.busyCount }))
                     : (pendingAction.disruptionPreview?.activity?.canDetect === false
@@ -1019,13 +1251,13 @@ window.__ModuleLoader__.load({
                           const execRes = await rpc('executeInstanceAction', { action: 'restart', confirmed: true, waitForIdle: true })
                           setBusy(false)
                           setPendingAction(null)
-                          if (!execRes.ok) setNotice({ tone: 'err', text: execRes.message })
+                          if (!execRes.ok) setNotice({ tone: 'err', text: formatRpcError(execRes) })
                           else {
                             setNotice({
                               tone: 'ok',
                               text: execRes.waitingForIdle
                                 ? tf('overview.waitingForIdleDispatched', { taskId: execRes.taskId, count: execRes.busyCount })
-                                : tf('overview.taskDispatched', { taskId: execRes.taskId, action: execRes.action }),
+                                : tf('overview.taskDispatched', { taskId: execRes.taskId, action: labelEnum('action', execRes.action) }),
                             })
                             const tRes = await rpc('getTaskStatus')
                             if (tRes.ok && Array.isArray(tRes.tasks)) setTasks(tRes.tasks)
@@ -1042,9 +1274,9 @@ window.__ModuleLoader__.load({
                         const execRes = await rpc('executeInstanceAction', { action: pendingAction.action, confirmed: true, waitForIdle: false })
                         setBusy(false)
                         setPendingAction(null)
-                        if (!execRes.ok) setNotice({ tone: 'err', text: execRes.message })
+                        if (!execRes.ok) setNotice({ tone: 'err', text: formatRpcError(execRes) })
                         else {
-                          setNotice({ tone: 'ok', text: tf('overview.taskDispatched', { taskId: execRes.taskId, action: execRes.action }) })
+                          setNotice({ tone: 'ok', text: tf('overview.taskDispatched', { taskId: execRes.taskId, action: labelEnum('action', execRes.action) }) })
                           const tRes = await rpc('getTaskStatus')
                           if (tRes.ok && Array.isArray(tRes.tasks)) setTasks(tRes.tasks)
                         }
@@ -1071,19 +1303,24 @@ window.__ModuleLoader__.load({
               ),
               tasks.length === 0
                 ? h('p', { className: 'xxg-hint' }, t('none'))
-                : h('div', { className: 'xxg-list' }, tasks.map(tk =>
-                  h('div', { key: tk.taskId, className: 'xxg-row' },
+                : h('div', { className: 'xxg-list' }, tasks.map(tk => {
+                  const isStalled = tk.status === 'running' && tk.holderAlive === false
+                  return h('div', { key: tk.taskId, className: 'xxg-row' },
                     h('div', null,
-                      h('div', { className: 'xxg-mono' }, `${tk.taskId} · ${tk.kind}`),
+                      h('div', null,
+                        h('span', { className: 'xxg-mono' }, tk.taskId),
+                        ' · ',
+                        h('span', null, labelEnum('task.kind', tk.kind)),
+                      ),
                       tk.error ? h('div', { className: 'xxg-hint' }, tk.error) : null,
                     ),
                     h('div', { className: 'xxg-actions' },
-                      tk.result?.outcome ? h('span', { className: 'xxg-pill' }, labelEnum('task.outcome', tk.result.outcome)) : null,
+                      tk.result?.outcome ? h('span', { className: 'xxg-pill' }, formatTaskOutcome(tk)) : null,
                       tk.verificationState ? h('span', { className: 'xxg-pill' }, labelEnum('task.verify', tk.verificationState)) : null,
-                      h('span', { className: pillClass(tk.status === 'succeeded' ? 'ok' : (tk.status === 'failed' ? 'err' : 'warn')) }, labelEnum('task.status', tk.status)),
+                      h('span', { className: pillClass(tk.status === 'succeeded' ? 'ok' : ((tk.status === 'failed' || isStalled) ? 'err' : 'warn')) }, labelEnum('task.status', isStalled ? 'stalled' : tk.status)),
                     ),
-                  ),
-                )),
+                  )
+                })),
             ),
 
             h('div', { className: 'xxg-card' },
@@ -1092,7 +1329,7 @@ window.__ModuleLoader__.load({
                 ? h('p', { className: 'xxg-hint' }, t('overview.noEvents'))
                 : h('div', { className: 'xxg-list' }, overview.recentEvents.map(ev =>
                   h('div', { key: ev.id, className: 'xxg-row' },
-                    h('span', null, `[${ev.category}] ${ev.message}`),
+                    h('span', null, `[${labelEnum('event.category', ev.category)}] ${formatEventMessage(ev)}`),
                     h('span', { className: 'xxg-hint xxg-mono' }, ev.timestamp),
                   ),
                 )),
@@ -1127,7 +1364,7 @@ window.__ModuleLoader__.load({
                     setBusy(true)
                     const res = await rpc('manageSuitePlugin', { action: 'install', spec: installSpec.trim() })
                     setBusy(false)
-                    if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                    if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                     else {
                       const installedSpec = installSpec.trim()
                       setInstallSpec('')
@@ -1140,7 +1377,7 @@ window.__ModuleLoader__.load({
             ),
             pendingSelfUpdate
               ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
-                h('div', null, pendingSelfUpdate.disruptionPreview?.message ?? ''),
+                h('div', null, t('plugins.selfUpdatePreview')),
                 h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
                   h('button', {
                     type: 'button',
@@ -1156,7 +1393,7 @@ window.__ModuleLoader__.load({
                       })
                       setBusy(false)
                       setPendingSelfUpdate(null)
-                      if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                      if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                       else setNotice({ tone: 'ok', text: tf('plugins.selfUpdateDispatched', { taskId: res.taskId }) })
                     },
                   }, t('confirm')),
@@ -1199,7 +1436,7 @@ window.__ModuleLoader__.load({
                           confirmed: true,
                         })
                         setBusy(false)
-                        if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                        if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else { setNotice({ tone: 'ok', text: tf('plugins.updated', { name: p.name }) }); await loadPlugins() }
                       },
                     }, p.enabled ? t('plugins.disable') : t('plugins.enable')),
@@ -1213,7 +1450,7 @@ window.__ModuleLoader__.load({
                         setBusy(false)
                         if (res.previewOnly && res.requiresExternalTask) {
                           setPendingSelfUpdate({ action: 'update', disruptionPreview: res.disruptionPreview })
-                        } else if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                        } else if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else { setNotice({ tone: 'ok', text: tf('plugins.updated', { name: p.name }) }); await loadPlugins() }
                       },
                     }, p.isGatewaySelf ? t('plugins.selfUpdate') : t('plugins.update')),
@@ -1236,7 +1473,7 @@ window.__ModuleLoader__.load({
                         setBusy(false)
                         if (res.previewOnly && res.requiresExternalTask) {
                           setPendingSelfUpdate({ action: 'rollback', spec: target, disruptionPreview: res.disruptionPreview })
-                        } else if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                        } else if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else { setNotice({ tone: 'ok', text: tf('plugins.rolledBack', { name: p.name }) }); await loadPlugins() }
                       },
                     }, t('plugins.rollback')),
@@ -1392,7 +1629,7 @@ window.__ModuleLoader__.load({
                               aliases,
                             })
                             setBusy(false)
-                            if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                            if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                             else {
                               setEditingCmd(null)
                               setNotice({ tone: 'ok', text: tf('commands.saved', { commandKey: cmd.commandKey }) })
@@ -1424,7 +1661,7 @@ window.__ModuleLoader__.load({
                             setBusy(true)
                             const res = await rpc('resetCommand', { commandKey: cmd.commandKey })
                             setBusy(false)
-                            if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                            if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                             else { setNotice({ tone: 'ok', text: tf('commands.resetDone', { commandKey: cmd.commandKey }) }); await loadCommands() }
                           },
                         }, t('commands.reset'))
@@ -1438,7 +1675,7 @@ window.__ModuleLoader__.load({
                             setBusy(true)
                             const res = await rpc('pruneOrphanCommand', { commandKey: cmd.commandKey })
                             setBusy(false)
-                            if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                            if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                             else { setNotice({ tone: 'ok', text: tf('commands.pruned', { commandKey: cmd.commandKey }) }); await loadCommands() }
                           },
                         }, t('commands.prune'))
@@ -1469,7 +1706,7 @@ window.__ModuleLoader__.load({
                     setBusy(true)
                     const res = await rpc('exportDiagnosticReport')
                     setBusy(false)
-                    if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                    if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                     else setReportJson(JSON.stringify(res.report, null, 2))
                   },
                 }, t('diag.exportReport')),
@@ -1481,7 +1718,7 @@ window.__ModuleLoader__.load({
                     setBusy(true)
                     const res = await rpc('createBackup', { reason: 'ui diagnostics snapshot' })
                     setBusy(false)
-                    if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                    if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                     else { setNotice({ tone: 'ok', text: tf('diag.backupCreated', { snapshotId: res.snapshot.snapshotId }) }); await loadDiagnostics(diagData?.mode || 'quick') }
                   },
                 }, t('diag.createBackup')),
@@ -1526,7 +1763,7 @@ window.__ModuleLoader__.load({
                       const res = await rpc('applyRepair', { repairActionId: repairPreview.repairActionId, confirmed: true })
                       setBusy(false)
                       setRepairPreview(null)
-                      if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                      if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                       else { setNotice({ tone: 'ok', text: t('diag.repairApplied') }); await loadDiagnostics('full') }
                     },
                   }, t('diag.applyRepair')),
@@ -1565,7 +1802,7 @@ window.__ModuleLoader__.load({
                         setBusy(true)
                         const res = await rpc('previewRepair', { repairActionId: f.repairActionId })
                         setBusy(false)
-                        if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                        if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else setRepairPreview({ repairActionId: f.repairActionId, preview: res.preview })
                       },
                     }, t('diag.previewRepair')),
@@ -1615,7 +1852,7 @@ window.__ModuleLoader__.load({
                         const res = await rpc('restoreBackup', { snapshotId: restorePreview.snapshotId, confirmed: true })
                         setBusy(false)
                         setRestorePreview(null)
-                        if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                        if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else setNotice({ tone: 'ok', text: tf('diag.restoredSnapshot', { snapshotId: res.snapshotId }) })
                       },
                     }, t('diag.restoreApply')),
@@ -1639,7 +1876,7 @@ window.__ModuleLoader__.load({
                         setBusy(true)
                         const res = await rpc('restoreBackup', { snapshotId: b.snapshotId, dryRun: true })
                         setBusy(false)
-                        if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                        if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else setRestorePreview(res)
                       },
                     }, t('diag.restorePreview')),
@@ -1818,7 +2055,7 @@ window.__ModuleLoader__.load({
                   }
                   const res = await rpc('saveSettings', payload)
                   setBusy(false)
-                  if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                  if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                   else { setNotice({ tone: 'ok', text: t('settings.saved') }); await loadSettings() }
                 },
               }, t('save')),

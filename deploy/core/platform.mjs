@@ -22,7 +22,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { isPidAlive, pathExists, readJsonSafe } from './fs-atomic.mjs'
-import { verifyProcessOwnership } from './process-probe.mjs'
+import { isShellWrapperProcess, verifyProcessOwnership } from './process-probe.mjs'
 import { fetchDesktopFeedRelease, fetchNpmDshDistTags, verifyArtifactChecksum } from './release.mjs'
 
 /**
@@ -65,6 +65,239 @@ export const VERIFIED_DESKTOP_FEEDS = Object.freeze({
 
 function delay(ms) {
   return new Promise(resolvePromise => setTimeout(resolvePromise, ms))
+}
+
+/**
+ * Decode Windows console output cleanly without GBK/OEM mojibake when native tools
+ * (such as `schtasks.exe`, `sc.exe`, or `taskkill.exe`) emit non-UTF-8 codepage bytes.
+ * @param {Buffer | Uint8Array | string | null | undefined} raw
+ * @returns {string}
+ */
+export function decodeWindowsOutput(raw) {
+  if (typeof raw === 'string') return raw
+  if (!raw || !(raw instanceof Uint8Array)) return ''
+  if (raw.byteLength === 0) return ''
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  } catch {}
+  for (const enc of ['gb18030', 'windows-1252']) {
+    try {
+      return new TextDecoder(enc, { fatal: false }).decode(raw)
+    } catch {}
+  }
+  return Buffer.from(raw).toString('utf8')
+}
+
+function escapePowerShellSingleQuoted(value) {
+  return String(value ?? '').replace(/'/gu, "''")
+}
+
+/**
+ * Split a Windows Task Scheduler full task name such as `\XiaoxingBot\xiaoxing-dsh-win-web`
+ * into `{ taskPath: '\\XiaoxingBot\\', leafName: 'xiaoxing-dsh-win-web' }`.
+ * @param {string} unitName
+ */
+export function splitWindowsTaskName(unitName) {
+  const normalized = String(unitName ?? '').replace(/\//gu, '\\').trim()
+  const withLeading = normalized.startsWith('\\') ? normalized : `\\${normalized}`
+  const idx = withLeading.lastIndexOf('\\')
+  if (idx <= 0) {
+    return { taskPath: '\\', leafName: withLeading.replace(/^\\/u, '') }
+  }
+  return {
+    taskPath: withLeading.slice(0, idx + 1),
+    leafName: withLeading.slice(idx + 1),
+  }
+}
+
+/**
+ * Build a UTF-8 PowerShell script that registers a current-user-scoped logon scheduled task
+ * (`Interactive` / `Limited`) via the Windows Task Scheduler API so non-admin standard users
+ * can enable login autostart without Administrator elevation (Windows acceptance F3).
+ */
+export function buildWindowsLogonTaskPowerShellScript({ unitName, launcherPath, description = 'XiaoxingBot Managed DSH Instance' }) {
+  const { taskPath, leafName } = splitWindowsTaskName(unitName)
+  return [
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$OutputEncoding = [Console]::OutputEncoding',
+    "$ErrorActionPreference = 'Stop'",
+    '$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name',
+    `$action = New-ScheduledTaskAction -Execute '${escapePowerShellSingleQuoted(launcherPath)}'`,
+    '$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user',
+    '$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited',
+    '$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew',
+    `Register-ScheduledTask -TaskPath '${escapePowerShellSingleQuoted(taskPath)}' -TaskName '${escapePowerShellSingleQuoted(leafName)}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description '${escapePowerShellSingleQuoted(description)}' -Force | Out-Null`,
+  ].join('; ')
+}
+
+function buildWindowsUnregisterTaskPowerShellScript(unitName) {
+  const { taskPath, leafName } = splitWindowsTaskName(unitName)
+  return [
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$OutputEncoding = [Console]::OutputEncoding',
+    "$ErrorActionPreference = 'Stop'",
+    `Unregister-ScheduledTask -TaskPath '${escapePowerShellSingleQuoted(taskPath)}' -TaskName '${escapePowerShellSingleQuoted(leafName)}' -Confirm:$false`,
+  ].join('; ')
+}
+
+/**
+ * Compute the exact non-protected Windows PIDs to terminate when stopping `targetPid`,
+ * strictly excluding `selfPid`, every ancestor of `selfPid`, and any `runner.mjs` task process
+ * so stopping a DSH host NEVER kills its own one-shot runner or invoking shell (Windows acceptance F1).
+ *
+ * @param {number} targetPid
+ * @param {number} selfPid
+ * @param {Array<{ pid: number, parentPid?: number, executablePath?: string, commandLine?: string }>} [processRows]
+ */
+export function selectWindowsStopTargets(targetPid, selfPid, processRows = []) {
+  if (Number.isInteger(selfPid) && selfPid > 0 && targetPid === selfPid) {
+    return {
+      ok: false,
+      refusedSelf: true,
+      targetPid,
+      protectedPids: [selfPid],
+      childPids: [],
+      stopPids: [],
+      hasProtectedDescendant: true,
+    }
+  }
+  const parentByPid = new Map()
+  const childrenByPid = new Map()
+  const runnerPids = new Set()
+  for (const row of Array.isArray(processRows) ? processRows : []) {
+    const pid = Number(row?.pid ?? row?.ProcessId)
+    const parentPid = Number(row?.parentPid ?? row?.ParentProcessId ?? 0)
+    if (!Number.isInteger(pid) || pid <= 0) continue
+    if (Number.isInteger(parentPid) && parentPid > 0) {
+      parentByPid.set(pid, parentPid)
+      let list = childrenByPid.get(parentPid)
+      if (!list) {
+        list = []
+        childrenByPid.set(parentPid, list)
+      }
+      list.push(pid)
+    }
+    const cmdLine = String(row?.commandLine ?? row?.CommandLine ?? '').replace(/\\/gu, '/')
+    if (/(?:^|[\s/"'])(?:deploy\/core\/)?runner\.mjs(?:[\s"']|$)/iu.test(cmdLine)) {
+      runnerPids.add(pid)
+    }
+  }
+
+  const protectedPids = new Set()
+  const markAncestorsProtected = startPid => {
+    let cur = startPid
+    let guard = 0
+    while (Number.isInteger(cur) && cur > 0 && !protectedPids.has(cur) && guard < 128) {
+      // If `targetPid` itself is an ancestor of `selfPid` (e.g. a fallback runner stopping the DSH host
+      // that launched it), stop walking BEFORE `targetPid` so `targetPid` can still be terminated while
+      // `selfPid` and every intermediate process below `targetPid` remain strictly protected!
+      if (cur === targetPid) break
+      protectedPids.add(cur)
+      cur = parentByPid.get(cur) ?? 0
+      guard += 1
+    }
+  }
+  if (Number.isInteger(selfPid) && selfPid > 0) markAncestorsProtected(selfPid)
+  for (const rPid of runnerPids) {
+    if (rPid !== targetPid) protectedPids.add(rPid)
+  }
+
+  const childPids = []
+  const visited = new Set([targetPid])
+  let hasProtectedDescendant = false
+
+  const collectDescendants = pid => {
+    const kids = childrenByPid.get(pid) ?? []
+    for (const kid of kids) {
+      if (visited.has(kid)) continue
+      visited.add(kid)
+      if (protectedPids.has(kid)) {
+        hasProtectedDescendant = true
+        continue
+      }
+      collectDescendants(kid)
+      childPids.push(kid)
+    }
+  }
+  collectDescendants(targetPid)
+
+  return {
+    ok: true,
+    refusedSelf: false,
+    targetPid,
+    protectedPids: [...protectedPids],
+    childPids,
+    stopPids: [...childPids, targetPid],
+    hasProtectedDescendant,
+  }
+}
+
+function quoteWindowsCmdToken(token) {
+  const str = String(token ?? '')
+  // Inside double quotes, cmd.exe treats spaces and & ^ | < > ( ) literally.
+  // Escape embedded double quotes safely and wrap every token.
+  return `"${str.replace(/"/gu, '""')}"`
+}
+
+/**
+ * Safe `cmd.exe /d /s /c` fallback for `.cmd`/`.bat` files when no JS entrypoint can be resolved,
+ * avoiding Node.js `shell: true` with arguments (DEP0190) and preserving spaces / `& ^ |` cleanly.
+ * @param {string} exe
+ * @param {string[]} args
+ */
+export function buildWindowsCmdFallbackLaunch(exe, args = []) {
+  const inner = [quoteWindowsCmdToken(exe), ...(Array.isArray(args) ? args : []).map(quoteWindowsCmdToken)].join(' ')
+  return {
+    command: process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${inner}"`],
+    shell: false,
+    windowsVerbatimArguments: true,
+    resolvedEntry: null,
+  }
+}
+
+function resolvePreferredWindowsNodeExe(dshHome = null) {
+  const resolvedHome = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
+  const managedNode = join(resolvedHome, 'xiaoxing', 'runtime', 'node', 'node.exe')
+  if (typeof process.env.XIAOXING_NODE === 'string' && process.env.XIAOXING_NODE.trim() && existsSync(process.env.XIAOXING_NODE.trim())) {
+    return process.env.XIAOXING_NODE.trim()
+  }
+  if (existsSync(managedNode)) return managedNode
+  if (process.execPath && /^node(?:\.exe)?$/iu.test(basename(process.execPath))) {
+    return process.execPath
+  }
+  return 'node.exe'
+}
+
+/**
+ * Resolve `npm.cmd` directly to `[nodeExe, npm-cli.js, ...args]` on Windows so `npm install`
+ * never triggers Node.js DEP0190 (`shell: true` with args). Falls back to `buildWindowsCmdFallbackLaunch`.
+ * @param {string[]} npmArgs
+ * @param {string | null} [envPath]
+ * @param {string | null} [dshHome]
+ */
+export function resolveWindowsNpmDirectLaunch(npmArgs, envPath = null, dshHome = null) {
+  const nodeExe = resolvePreferredWindowsNodeExe(dshHome)
+  const candidateDirs = []
+  if (nodeExe && nodeExe !== 'node.exe') candidateDirs.push(dirname(nodeExe))
+  if (process.execPath) candidateDirs.push(dirname(process.execPath))
+  for (const part of String(envPath ?? process.env.PATH ?? '').split(';')) {
+    const trimmed = part.trim()
+    if (trimmed) candidateDirs.push(trimmed)
+  }
+  for (const dir of [...new Set(candidateDirs)]) {
+    const npmCli = join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    if (existsSync(npmCli)) {
+      return {
+        command: nodeExe,
+        args: [npmCli, ...npmArgs],
+        shell: false,
+        windowsVerbatimArguments: false,
+        resolvedEntry: npmCli,
+      }
+    }
+  }
+  return buildWindowsCmdFallbackLaunch('npm.cmd', npmArgs)
 }
 
 /**
@@ -489,6 +722,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
   const launcherScript = [
     '@echo off',
+    'chcp 65001 >nul',
     'setlocal',
     `set "DSH_HOME=${profile.dshHome}"`,
     `set "DSH_PROFILE=${profile.name}"`,
@@ -509,7 +743,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     launcherScript,
     requiresPrivilege: false,
     content: JSON.stringify({ taskName, launcherPath, executable: exe, arguments: taskArgs, dshHome: profile.dshHome }, null, 2),
-    commandPreview: `schtasks /Create /TN "${taskName}" /SC ONLOGON /TR "\\"${launcherPath}\\"" /F`,
+    commandPreview: `Register-ScheduledTask -TaskPath "\\XiaoxingBot\\" -TaskName "${unitName}" -AtLogOn (CurrentUser, Interactive/Limited) -> "${launcherPath}"`,
   }
 }
 
@@ -629,24 +863,16 @@ export function resolveWindowsDirectLaunch(exe, args, dshHome = null) {
   }
 
   if (!jsEntry) {
-    return { command: exe, args, shell: true, resolvedEntry: null }
+    return buildWindowsCmdFallbackLaunch(exe, args)
   }
 
-  const resolvedHome = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
-  const managedNode = join(resolvedHome, 'xiaoxing', 'runtime', 'node', 'node.exe')
-  let nodeExe = 'node.exe'
-  if (typeof process.env.XIAOXING_NODE === 'string' && process.env.XIAOXING_NODE.trim() && existsSync(process.env.XIAOXING_NODE.trim())) {
-    nodeExe = process.env.XIAOXING_NODE.trim()
-  } else if (existsSync(managedNode)) {
-    nodeExe = managedNode
-  } else if (process.execPath && /^node(?:\.exe)?$/iu.test(basename(process.execPath))) {
-    nodeExe = process.execPath
-  }
+  const nodeExe = resolvePreferredWindowsNodeExe(dshHome)
 
   return {
     command: nodeExe,
     args: [jsEntry, ...args],
     shell: false,
+    windowsVerbatimArguments: false,
     resolvedEntry: jsEntry,
   }
 }
@@ -702,12 +928,27 @@ export function createPlatformAdapter(overrides = {}) {
   const arch = overrides.arch ?? process.arch
   const execCmd = typeof overrides.execCmd === 'function'
     ? overrides.execCmd
-    : (cmd, args, opts = {}) => spawnSync(cmd, args, {
-      encoding: 'utf8',
-      timeout: 10_000,
-      windowsHide: true,
-      ...opts,
-    })
+    : (cmd, args, opts = {}) => {
+      if (platform === 'win32' && opts.encoding !== 'buffer') {
+        const res = spawnSync(cmd, args, {
+          timeout: 10_000,
+          windowsHide: true,
+          ...opts,
+          encoding: 'buffer',
+        })
+        return {
+          ...res,
+          stdout: decodeWindowsOutput(res.stdout),
+          stderr: decodeWindowsOutput(res.stderr),
+        }
+      }
+      return spawnSync(cmd, args, {
+        encoding: 'utf8',
+        timeout: 10_000,
+        windowsHide: true,
+        ...opts,
+      })
+    }
   const getUid = typeof overrides.getUid === 'function'
     ? overrides.getUid
     : () => (typeof process.getuid === 'function' ? process.getuid() : 0)
@@ -1172,15 +1413,40 @@ export function createPlatformAdapter(overrides = {}) {
               await mkdir(dirname(def.launcherPath), { recursive: true })
               await writeFile(def.launcherPath, def.launcherScript, 'utf8')
             }
-            const tr = def.launcherPath ? `"${def.launcherPath}"` : `"${installation?.executablePath || 'dsh'}"`
-            const create = execCmd('schtasks', ['/Create', '/TN', def.unitName, '/SC', 'ONLOGON', '/TR', tr, '/F'])
-            if (create.error || create.status !== 0) {
-              await rollbackLauncher()
-              return {
-                ok: false,
-                code: 'SCHTASKS_FAILED',
-                definition: def,
-                message: create.stderr?.trim() || create.stdout?.trim() || create.error?.message || `schtasks /Create failed for ${def.unitName}`,
+            // F3: Prefer current-user-scoped Windows Task Scheduler API (Interactive / Limited)
+            // so standard (non-admin) users can register login autostart cleanly with UTF-8 errors.
+            const launcherTarget = def.launcherPath || installation?.executablePath || 'dsh'
+            const psScript = buildWindowsLogonTaskPowerShellScript({
+              unitName: def.unitName,
+              launcherPath: launcherTarget,
+              description: `Xiaoxing Managed DSH Instance (${instance.displayName ?? instance.id})`,
+            })
+            const psEncoded = Buffer.from(psScript, 'utf16le').toString('base64')
+            let registered = false
+            let psErrorDetail = null
+            for (const shellBin of ['powershell.exe', 'pwsh']) {
+              const psRes = execCmd(shellBin, ['-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded], { timeout: 15_000 })
+              if (!psRes.error && psRes.status === 0) {
+                registered = true
+                break
+              }
+              const detail = String(psRes.stderr ?? psRes.stdout ?? psRes.error?.message ?? '').trim()
+              if (detail && detail !== 'unexpected' && !/ENOENT/iu.test(detail)) {
+                psErrorDetail = detail
+              }
+            }
+            if (!registered) {
+              const tr = def.launcherPath ? `"${def.launcherPath}"` : `"${installation?.executablePath || 'dsh'}"`
+              const create = execCmd('schtasks', ['/Create', '/TN', def.unitName, '/SC', 'ONLOGON', '/TR', tr, '/F'])
+              if (create.error || create.status !== 0) {
+                await rollbackLauncher()
+                const schDetail = String(create.stderr ?? create.stdout ?? create.error?.message ?? '').trim()
+                return {
+                  ok: false,
+                  code: 'SCHTASKS_FAILED',
+                  definition: def,
+                  message: psErrorDetail || schDetail || `Task Scheduler registration failed for ${def.unitName}`,
+                }
               }
             }
             const verify = execCmd('schtasks', ['/Query', '/TN', def.unitName, '/FO', 'LIST'])
@@ -1199,11 +1465,23 @@ export function createPlatformAdapter(overrides = {}) {
           if (!preQuery.error && preQuery.status === 0) {
             const del = execCmd('schtasks', ['/Delete', '/TN', def.unitName, '/F'])
             if (del.error || del.status !== 0) {
-              return {
-                ok: false,
-                code: 'SCHTASKS_FAILED',
-                definition: def,
-                message: del.stderr?.trim() || del.stdout?.trim() || del.error?.message || `schtasks /Delete failed for ${def.unitName}`,
+              const unregScript = buildWindowsUnregisterTaskPowerShellScript(def.unitName)
+              const unregEncoded = Buffer.from(unregScript, 'utf16le').toString('base64')
+              let unregistered = false
+              for (const shellBin of ['powershell.exe', 'pwsh']) {
+                const psDel = execCmd(shellBin, ['-NoProfile', '-NonInteractive', '-EncodedCommand', unregEncoded], { timeout: 15_000 })
+                if (!psDel.error && psDel.status === 0) {
+                  unregistered = true
+                  break
+                }
+              }
+              if (!unregistered) {
+                return {
+                  ok: false,
+                  code: 'SCHTASKS_FAILED',
+                  definition: def,
+                  message: del.stderr?.trim() || del.stdout?.trim() || del.error?.message || `schtasks /Delete failed for ${def.unitName}`,
+                }
               }
             }
           }
@@ -1386,6 +1664,8 @@ export function createPlatformAdapter(overrides = {}) {
 
       if (platform === 'win32') {
         const psScript = [
+          '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+          '$OutputEncoding = [Console]::OutputEncoding',
           "$ErrorActionPreference = 'SilentlyContinue'",
           "$ProgressPreference = 'SilentlyContinue'",
           `$c = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'`,
@@ -1431,6 +1711,8 @@ export function createPlatformAdapter(overrides = {}) {
       }
       if (platform !== 'win32') return null
       const psScript = [
+        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+        '$OutputEncoding = [Console]::OutputEncoding',
         "$ErrorActionPreference = 'SilentlyContinue'",
         "$rows = @(Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -and ($_.CommandLine -match 'dsh|deepseek|profile')) -or ($_.ExecutablePath -and ($_.ExecutablePath -match 'dsh|deepseek|node')) } | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; executablePath = [string]$_.ExecutablePath; commandLine = [string]$_.CommandLine } })",
         'if ($rows.Count -gt 0) { $rows | ConvertTo-Json -Compress } else { "[]" }',
@@ -1447,7 +1729,6 @@ export function createPlatformAdapter(overrides = {}) {
           if (!raw) return null
           const parsed = JSON.parse(raw)
           const rows = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : [])
-          const shellWrapperRe = /(?:^|[\\/])(?:cmd|powershell|pwsh|conhost|schtasks)\.exe$/iu
           const matches = []
           for (const row of rows) {
             const pid = Number(row?.pid ?? row?.ProcessId)
@@ -1458,11 +1739,13 @@ export function createPlatformAdapter(overrides = {}) {
             const commandLine = typeof row?.commandLine === 'string'
               ? row.commandLine
               : (typeof row?.CommandLine === 'string' ? row.CommandLine : '')
+            // F2: Never treat shell/script wrappers (cmd, pwsh, powershell, etc.) as a discovered DSH host.
+            if (isShellWrapperProcess(executablePath, commandLine)) continue
             // Skip Electron renderer/GPU/utility child helpers so Desktop resolves to the main host process.
             if (instance?.mode === 'desktop' && /--type=/iu.test(commandLine)) continue
             const ownership = verifyProcessOwnership(
               { pid, executablePath, commandLine },
-              { instance, installation, profile },
+              { instance, installation, profile, strictDiscovery: true },
             )
             if (!ownership.owned) continue
             matches.push({
@@ -1471,11 +1754,9 @@ export function createPlatformAdapter(overrides = {}) {
               executablePath,
               commandLine,
               reason: ownership.reason,
-              isShellWrapper: shellWrapperRe.test(executablePath),
             })
           }
           if (matches.length === 0) return null
-          matches.sort((a, b) => Number(a.isShellWrapper) - Number(b.isShellWrapper))
           return matches[0]
         } catch {}
       }
@@ -1690,7 +1971,8 @@ export function createPlatformAdapter(overrides = {}) {
           detached: true,
           stdio: ['ignore', outFd, outFd],
           windowsHide: true,
-          shell: launchSpec.shell,
+          shell: false,
+          ...(launchSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           env: {
             ...process.env,
             PATH: envPath,
@@ -1788,34 +2070,88 @@ export function createPlatformAdapter(overrides = {}) {
         return { ok: true, alreadyStopped: true, stoppedPid: null }
       }
       if (platform === 'win32') {
-        let taskkillOk = false
-        try {
-          const graceful = spawnSync('taskkill', ['/PID', String(pid), '/T'], { timeout: 5000, windowsHide: true })
-          if (!graceful.error) taskkillOk = true
-        } catch {}
-        if (!taskkillOk) {
+        // F1 & F6: Enumerate process tree via Win32_Process and NEVER use blind `taskkill /T`,
+        // so we strictly exclude our own runner process, its ancestors, and any other runner.mjs.
+        let processRows = []
+        const treePs = [
+          '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+          '$OutputEncoding = [Console]::OutputEncoding',
+          "$ErrorActionPreference = 'SilentlyContinue'",
+          '$rows = @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parentPid = [int]$_.ParentProcessId; executablePath = [string]$_.ExecutablePath; commandLine = [string]$_.CommandLine } })',
+          'if ($rows.Count -gt 0) { $rows | ConvertTo-Json -Compress } else { "[]" }',
+        ].join('; ')
+        const treeEncoded = Buffer.from(treePs, 'utf16le').toString('base64')
+        for (const shellBin of ['powershell.exe', 'pwsh']) {
           try {
-            process.kill(pid, 'SIGTERM')
-          } catch (error) {
-            if (error?.code === 'ESRCH') return { ok: true, alreadyStopped: true, stoppedPid: pid }
-            return { ok: false, code: 'STOP_FAILED', message: `Failed to signal PID ${pid}: ${error.message}` }
+            const treeRes = execCmd(shellBin, ['-NoProfile', '-NonInteractive', '-EncodedCommand', treeEncoded], { timeout: 4000, windowsHide: true })
+            if (!treeRes.error && treeRes.status === 0 && treeRes.stdout?.trim()) {
+              const parsed = JSON.parse(treeRes.stdout.trim())
+              processRows = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : [])
+              break
+            }
+          } catch {}
+        }
+        const stopPlan = selectWindowsStopTargets(pid, process.pid, processRows)
+        if (stopPlan.refusedSelf) {
+          return {
+            ok: false,
+            code: 'STOP_REFUSED_SELF',
+            message: `Refusing to terminate PID ${pid} because it is the current manager/runner process itself (pid=${process.pid}).`,
           }
         }
-        const deadline = Date.now() + 3500
-        while (Date.now() < deadline) {
-          if (!isPidAlive(pid)) return { ok: true, stoppedPid: pid, signal: taskkillOk ? 'TASKKILL_T' : 'SIGTERM' }
-          await delay(100)
-        }
+        const explicitPidArgs = stopPlan.stopPids.flatMap(target => ['/PID', String(target)])
+        let gracefulDispatched = false
         try {
-          const forced = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 5000, windowsHide: true })
-          if (forced.error) process.kill(pid, 'SIGKILL')
+          const graceful = execCmd('taskkill', explicitPidArgs, { timeout: 5000, windowsHide: true })
+          if (!graceful.error && graceful.status === 0) gracefulDispatched = true
+        } catch {}
+        if (gracefulDispatched) {
+          const deadline = Date.now() + 4000
+          while (Date.now() < deadline) {
+            if (!isPidAlive(pid)) {
+              return {
+                ok: true,
+                stoppedPid: pid,
+                signal: 'WM_CLOSE',
+                graceful: true,
+                excludedProtectedPids: stopPlan.hasProtectedDescendant,
+              }
+            }
+            await delay(100)
+          }
+        } else if (!isPidAlive(pid)) {
+          return {
+            ok: true,
+            stoppedPid: pid,
+            signal: 'WM_CLOSE',
+            graceful: true,
+            excludedProtectedPids: stopPlan.hasProtectedDescendant,
+          }
+        }
+        const remainingPids = stopPlan.stopPids.filter(p => p === pid || isPidAlive(p))
+        const forcedArgs = [...remainingPids.flatMap(target => ['/PID', String(target)]), '/F']
+        try {
+          const forced = execCmd('taskkill', forcedArgs, { timeout: 5000, windowsHide: true })
+          if (forced.error && isPidAlive(pid)) process.kill(pid, 'SIGKILL')
         } catch (error) {
-          if (error?.code !== 'ESRCH') {
+          if (error?.code !== 'ESRCH' && isPidAlive(pid)) {
             try { process.kill(pid, 'SIGKILL') } catch {}
           }
         }
-        await delay(200)
-        return { ok: !isPidAlive(pid), stoppedPid: pid, signal: 'TASKKILL_TF' }
+        const forceDeadline = Date.now() + 1200
+        while (Date.now() < forceDeadline && isPidAlive(pid)) {
+          await delay(100)
+        }
+        return {
+          ok: !isPidAlive(pid),
+          stoppedPid: pid,
+          signal: 'TASKKILL_F',
+          graceful: false,
+          excludedProtectedPids: stopPlan.hasProtectedDescendant,
+          forcedReason: gracefulDispatched
+            ? 'Process did not exit within graceful WM_CLOSE window; terminated verified non-protected PIDs.'
+            : 'Windows consoleless process does not accept WM_CLOSE or POSIX SIGTERM; terminated verified non-protected PIDs without tree-killing runner/ancestors.',
+        }
       }
       try {
         process.kill(pid, 'SIGTERM')
@@ -1909,11 +2245,12 @@ export function createPlatformAdapter(overrides = {}) {
       } else {
         const launchSpec = platform === 'win32'
           ? resolveWindowsDirectLaunch(cli, fullArgs, profile.dshHome)
-          : { command: cli, args: fullArgs, shell: false }
+          : { command: cli, args: fullArgs, shell: false, windowsVerbatimArguments: false }
         res = spawnSync(launchSpec.command, launchSpec.args, {
           stdio: ['ignore', 'ignore', 2],
           env: runEnv,
-          shell: launchSpec.shell,
+          shell: false,
+          ...(launchSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           timeout: 180_000,
           windowsHide: true,
         })
@@ -1956,10 +2293,15 @@ export function createPlatformAdapter(overrides = {}) {
         return { ok: true, dryRun: true, exitCode: 0, command: [cli, ...fullArgs], message: `[dry-run] ${cli} ${fullArgs.join(' ')}` }
       }
       const envPath = buildRuntimePath(platform, [dirname(cli)], profile.dshHome)
-      const res = spawnSync(cli, fullArgs, {
+      const launchSpec = platform === 'win32'
+        ? resolveWindowsDirectLaunch(cli, fullArgs, profile.dshHome)
+        : { command: cli, args: fullArgs, shell: false, windowsVerbatimArguments: false }
+      const res = spawnSync(launchSpec.command, launchSpec.args, {
         stdio: ['inherit', 2, 2],
         env: { ...process.env, PATH: envPath, DSH_HOME: profile.dshHome },
-        shell: platform === 'win32' && cli.toLowerCase().endsWith('.cmd'),
+        shell: false,
+        windowsHide: true,
+        ...(launchSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       })
       if (res.error) {
         return { ok: false, exitCode: 1, message: res.error.message }
@@ -2048,10 +2390,16 @@ export function createPlatformAdapter(overrides = {}) {
       }
 
       await mkdir(targetDir, { recursive: true })
-      const res = spawnSync(npmCmd, npmArgs, {
+      const npmEnvPath = buildRuntimePath(platform, [], null)
+      const npmLaunchSpec = platform === 'win32'
+        ? resolveWindowsNpmDirectLaunch(npmArgs, npmEnvPath, null)
+        : { command: npmCmd, args: npmArgs, shell: false, windowsVerbatimArguments: false }
+      const res = spawnSync(npmLaunchSpec.command, npmLaunchSpec.args, {
         stdio: ['inherit', 2, 2],
-        shell: platform === 'win32',
-        env: { ...process.env, PATH: buildRuntimePath(platform, [], null) },
+        shell: false,
+        windowsHide: true,
+        ...(npmLaunchSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        env: { ...process.env, PATH: npmEnvPath },
       })
       if (res.error) {
         return {
@@ -2084,10 +2432,15 @@ export function createPlatformAdapter(overrides = {}) {
       if (pkg.exists && !pkg.error && typeof pkg.value?.version === 'string') {
         installedVersion = pkg.value.version
       } else {
-        const verRes = spawnSync(executablePath, ['--version'], {
+        const verLaunchSpec = platform === 'win32'
+          ? resolveWindowsDirectLaunch(executablePath, ['--version'], null)
+          : { command: executablePath, args: ['--version'], shell: false, windowsVerbatimArguments: false }
+        const verRes = spawnSync(verLaunchSpec.command, verLaunchSpec.args, {
           encoding: 'utf8',
           timeout: 10_000,
-          shell: platform === 'win32',
+          shell: false,
+          windowsHide: true,
+          ...(verLaunchSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         })
         if (verRes.status === 0 && verRes.stdout?.trim()) {
           installedVersion = verRes.stdout.trim()

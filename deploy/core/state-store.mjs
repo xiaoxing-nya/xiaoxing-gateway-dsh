@@ -26,7 +26,7 @@ export const DEFAULT_MANAGER_SETTINGS = Object.freeze({
   autoUpgradePlugins: false,
   backupRetentionCount: 10,
   logRetentionLines: 500,
-  redactPathsInReports: false,
+  redactPathsInReports: true,
   defaultOfflineDir: '',
 })
 

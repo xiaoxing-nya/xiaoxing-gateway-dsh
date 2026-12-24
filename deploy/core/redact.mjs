@@ -51,17 +51,44 @@ export function redactText(input) {
  * @param {object} [options]
  * @param {number} [options.maxDepth=8] - recursion depth cap.
  * @param {string[]} [options.redactPaths] - optional path prefixes to replace with `<path>`.
+ * @param {boolean} [options.redactUserPaths=false] - also redact generic Windows/macOS/Linux user-home segments.
  * @returns {unknown} sanitized plain JSON value.
  */
 export function sanitizeValue(value, options = {}) {
   const maxDepth = typeof options.maxDepth === 'number' && options.maxDepth > 0 ? options.maxDepth : 8
-  const redactPaths = Array.isArray(options.redactPaths) ? options.redactPaths.filter(p => typeof p === 'string' && p.length > 0) : []
+  const redactUserPaths = options.redactUserPaths === true
+  const rawPaths = Array.isArray(options.redactPaths)
+    ? options.redactPaths
+      .filter(p => typeof p === 'string' && p.trim().length > 0)
+      .map(p => p.trim().replace(/[\\/]+$/u, ''))
+      .filter(p => p.length > 2)
+    : []
+  // Sort longest first so nested directories (stateDir / profileDir / tmpdir) collapse before parent home prefixes.
+  const uniquePaths = [...new Set(rawPaths)].sort((a, b) => b.length - a.length)
+  const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const pathMatchers = []
+  for (const prefix of uniquePaths) {
+    const isWinDrive = /^[A-Za-z]:[\\/]/u.test(prefix)
+    const flags = isWinDrive ? 'giu' : 'gu'
+    const forward = prefix.replace(/\\/gu, '/')
+    const backslash = prefix.replace(/\//gu, '\\')
+    const doubleBackslash = backslash.replace(/\\/gu, '\\\\')
+    const variants = [...new Set([prefix, forward, backslash, doubleBackslash])]
+    for (const v of variants) {
+      pathMatchers.push(new RegExp(escapeRegex(v), flags))
+    }
+  }
   const seen = new WeakSet()
 
   function maskPaths(str) {
     let out = redactText(str)
-    for (const prefix of redactPaths) {
-      if (out.includes(prefix)) out = out.split(prefix).join('<redacted-path>')
+    for (const rx of pathMatchers) {
+      out = out.replace(rx, '<redacted-path>')
+    }
+    if (redactUserPaths) {
+      // Redact any remaining local username segments across Windows (`C:\Users\name`), macOS (`/Users/name`), and Linux (`/home/name`).
+      out = out.replace(/([A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/))(?!<redacted-user>)([^\\/\s"',;}\]]+)/giu, '$1<redacted-user>')
+      out = out.replace(/((?:^|[\s"'(=:,\[])\/(?:Users|home)\/)(?!<redacted-user>)([^\\/\s"',;}\]]+)/gu, '$1<redacted-user>')
     }
     return out
   }
