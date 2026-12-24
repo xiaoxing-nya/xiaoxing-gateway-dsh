@@ -14,7 +14,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -67,6 +67,54 @@ function slugId(prefix, raw) {
     .replace(/^-+|-+$/gu, '')
     .slice(0, 36)
   return `${prefix}-${clean || Date.now().toString(36)}`
+}
+
+function normalizePathKey(dirPath, platform = process.platform) {
+  const abs = resolve(String(dirPath || ''))
+  return platform === 'win32' ? abs.toLowerCase() : abs
+}
+
+function pathShortHash(dirPath, platform = process.platform) {
+  return createHash('sha256').update(normalizePathKey(dirPath, platform)).digest('hex').slice(0, 8)
+}
+
+/**
+ * Shared strict validation for setup/register mode, channel, and Web port across interactive wizard and CLI (S05).
+ */
+export function validateModeAndPort({ mode, port, channel, allowEmptyPort = false } = {}) {
+  let resolvedMode = 'web'
+  if (mode !== undefined && mode !== null && mode !== '') {
+    const cleanMode = String(mode).trim().toLowerCase()
+    if (cleanMode !== 'web' && cleanMode !== 'desktop') {
+      throw makeError('INVALID_ARGUMENT', `Invalid mode "${mode}". Allowed values: web, desktop.`)
+    }
+    resolvedMode = cleanMode
+  }
+  let resolvedChannel
+  if (channel !== undefined && channel !== null && channel !== '') {
+    const cleanChannel = String(channel).trim().toLowerCase()
+    if (cleanChannel !== 'stable' && cleanChannel !== 'dev' && cleanChannel !== 'nightly') {
+      throw makeError('INVALID_ARGUMENT', `Invalid channel "${channel}". Allowed values: stable, dev.`)
+    }
+    resolvedChannel = cleanChannel === 'nightly' ? 'dev' : cleanChannel
+  }
+  let resolvedPort = null
+  if (resolvedMode === 'web') {
+    if (port === undefined || port === null || port === '') {
+      resolvedPort = allowEmptyPort ? undefined : 3480
+    } else {
+      const strPort = String(port).trim()
+      if (!/^\d+$/u.test(strPort)) {
+        throw makeError('INVALID_ARGUMENT', `Invalid port "${port}". Port must be an integer between 1024 and 65535.`)
+      }
+      const numPort = Number(strPort)
+      if (!Number.isInteger(numPort) || numPort < 1024 || numPort > 65535) {
+        throw makeError('INVALID_ARGUMENT', `Invalid port "${port}". Port must be an integer between 1024 and 65535.`)
+      }
+      resolvedPort = numPort
+    }
+  }
+  return { mode: resolvedMode, channel: resolvedChannel, port: resolvedPort }
 }
 
 function isSafeManagedInstallDir(installDir, dshHome, profileDir) {
@@ -528,7 +576,18 @@ export class GatewayManager {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
   }
 
-  async init() {
+  async init({ dryRun = false } = {}) {
+    if (dryRun) {
+      const alreadyInitialized = await this.store.isInitialized()
+      return {
+        ok: true,
+        dryRun: true,
+        stateDir: this.store.stateDir,
+        alreadyInitialized,
+        wouldCreate: alreadyInitialized ? [] : [this.store.stateDir, this.store.registryPath],
+        capabilities: this.platform.getCapabilities(),
+      }
+    }
     await this.store.ensureLayout()
     const reg = await this.store.mutateRegistry(r => r)
     await this.store.appendEvent({
@@ -563,21 +622,41 @@ export class GatewayManager {
     if (!spec || typeof spec !== 'object') {
       throw makeError('INVALID_ARGUMENT', 'Instance registration spec must be an object')
     }
-    const mode = spec.mode === 'desktop' ? 'desktop' : 'web'
+    const validated = validateModeAndPort({
+      mode: spec.mode,
+      port: spec.port,
+      channel: spec.channel,
+      allowEmptyPort: true,
+    })
+    const mode = validated.mode
+    const dryRun = spec.dryRun === true
     const profileName = String(spec.profileName || (mode === 'desktop' ? 'desktop' : 'web')).trim()
     const dshHome = resolve(spec.dshHome || process.env.DSH_HOME || join(this.store.stateDir, '..', '..', '..'))
     const profileDir = resolve(spec.profileDir || join(dshHome, 'profiles', profileName))
     const installDir = resolve(spec.installDir || join(this.store.stateDir, 'installations', mode))
     const now = new Date().toISOString()
+    const instlKind = mode === 'desktop' ? 'desktop' : 'web-cli'
+    const normInstallDir = normalizePathKey(installDir, this.platform.platform)
 
-    return this.store.mutateRegistry(reg => {
-      const installationId = spec.installationId || slugId('instl', `${mode}-${spec.version || 'local'}`)
+    const buildPlan = reg => {
+      // S03: Identify an installation by normalized installDir (+ kind), NOT by version alone,
+      // so two distinct directories holding the same DSH version never overwrite each other!
+      let installationId = spec.installationId || null
+      if (!installationId) {
+        const matchedByPath = Object.values(reg.installations).find(item =>
+          item
+          && item.kind === instlKind
+          && item.installDir
+          && normalizePathKey(item.installDir, this.platform.platform) === normInstallDir,
+        )
+        installationId = matchedByPath ? matchedByPath.id : `instl-${mode}-${pathShortHash(installDir, this.platform.platform)}`
+      }
       const existingInstl = reg.installations[installationId]
-      reg.installations[installationId] = {
+      const nextInstl = {
         id: installationId,
-        kind: mode === 'desktop' ? 'desktop' : 'web-cli',
+        kind: instlKind,
         source: spec.source === 'managed' ? 'managed' : 'adopted',
-        channel: spec.channel === 'dev' ? 'dev' : (existingInstl?.channel || 'stable'),
+        channel: validated.channel ?? existingInstl?.channel ?? 'stable',
         version: String(spec.version || existingInstl?.version || 'unknown'),
         installDir,
         executablePath: spec.executablePath ? resolve(spec.executablePath) : (existingInstl?.executablePath ?? null),
@@ -595,11 +674,12 @@ export class GatewayManager {
       const profileId = spec.profileId || slugId('prof', `${profileName}-${Buffer.from(profileDir).toString('hex').slice(0, 6)}`)
       const existingProf = reg.profiles[profileId]
       const writable = spec.writable !== false
+      const instanceId = spec.id || slugId('inst', `${mode}-${profileName}`)
 
       // Enforce handoff §4: concurrent instances must NOT share a writable Profile by default!
       if (writable && !spec.allowSharedWritableProfile) {
         const conflict = Object.values(reg.instances).find(inst =>
-          inst.id !== spec.id && inst.profileId === profileId && reg.profiles[inst.profileId]?.writable !== false,
+          inst.id !== instanceId && inst.profileId === profileId && reg.profiles[inst.profileId]?.writable !== false,
         )
         if (conflict) {
           throw makeError(
@@ -610,7 +690,7 @@ export class GatewayManager {
         }
       }
 
-      reg.profiles[profileId] = {
+      const nextProf = {
         id: profileId,
         name: profileName,
         dshHome,
@@ -624,9 +704,8 @@ export class GatewayManager {
         updatedAt: now,
       }
 
-      const instanceId = spec.id || slugId('inst', `${mode}-${profileName}`)
       const existingInst = reg.instances[instanceId]
-      reg.instances[instanceId] = {
+      const nextInst = {
         id: instanceId,
         displayName: String(spec.displayName || existingInst?.displayName || `${mode === 'desktop' ? 'DSH Desktop' : 'DSH Web'} (${profileName})`),
         mode,
@@ -634,7 +713,7 @@ export class GatewayManager {
         profileId,
         launchConfig: {
           host: mode === 'web' ? String(spec.host || existingInst?.launchConfig?.host || '127.0.0.1') : null,
-          port: mode === 'web' ? (spec.port ?? existingInst?.launchConfig?.port ?? 3080) : null,
+          port: mode === 'web' ? (validated.port ?? existingInst?.launchConfig?.port ?? 3080) : null,
           openBrowser: mode === 'web' ? (spec.openBrowser ?? existingInst?.launchConfig?.openBrowser ?? false) : false,
           extraArgs: Array.isArray(spec.extraArgs) ? spec.extraArgs : (existingInst?.launchConfig?.extraArgs ?? []),
         },
@@ -658,12 +737,38 @@ export class GatewayManager {
         updatedAt: now,
       }
 
+      const sharedWithInstances = Object.values(reg.instances)
+        .filter(i => i.id !== instanceId && i.installationId === installationId)
+        .map(i => i.id)
+      return { installationId, profileId, instanceId, nextInstl, nextProf, nextInst, sharedWithInstances }
+    }
+
+    if (dryRun) {
+      const currentReg = await this.store.readRegistry()
+      const plan = buildPlan(currentReg)
+      return {
+        ok: true,
+        dryRun: true,
+        instance: plan.nextInst,
+        installation: plan.nextInstl,
+        profile: plan.nextProf,
+        sharedWithInstances: plan.sharedWithInstances,
+      }
+    }
+
+    let plannedId = null
+    return this.store.mutateRegistry(reg => {
+      const plan = buildPlan(reg)
+      plannedId = plan.instanceId
+      reg.installations[plan.installationId] = plan.nextInstl
+      reg.profiles[plan.profileId] = plan.nextProf
+      reg.instances[plan.instanceId] = plan.nextInst
       if (!reg.defaultInstanceId || Object.keys(reg.instances).length === 1) {
-        reg.defaultInstanceId = instanceId
+        reg.defaultInstanceId = plan.instanceId
       }
       return reg
     }).then(reg => {
-      const id = spec.id || Object.keys(reg.instances).find(k => reg.instances[k].profileId && reg.profiles[reg.instances[k].profileId]?.profileDir === profileDir)
+      const id = plannedId || spec.id || Object.keys(reg.instances).find(k => reg.instances[k].profileId && reg.profiles[reg.instances[k].profileId]?.profileDir === profileDir)
       return {
         ok: true,
         instance: reg.instances[id],
@@ -686,7 +791,19 @@ export class GatewayManager {
     }
   }
 
-  async selectDefaultInstance(instanceId) {
+  async selectDefaultInstance(instanceId, { dryRun = false } = {}) {
+    if (dryRun) {
+      const reg = await this.store.readRegistry()
+      if (!reg.instances[instanceId]) {
+        throw makeError('INSTANCE_NOT_FOUND', `Instance "${instanceId}" does not exist`)
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        wouldSelect: instanceId,
+        defaultInstanceId: reg.defaultInstanceId,
+      }
+    }
     return this.store.mutateRegistry(reg => {
       if (!reg.instances[instanceId]) {
         throw makeError('INSTANCE_NOT_FOUND', `Instance "${instanceId}" does not exist`)
@@ -705,7 +822,10 @@ export class GatewayManager {
     const reg = await this.store.readRegistry()
     const all = Object.values(reg.instances)
     if (all.length === 0) {
-      throw makeError('INSTANCE_NOT_FOUND', 'No DSH instances are registered yet. Run `init` or `adopt` first.')
+      throw makeError(
+        'INSTANCE_NOT_FOUND',
+        'No DSH instances are registered yet. New setup: run "xiaoxing setup --interactive" (or "xiaoxing setup --mode web --start"). Existing DSH: run "xiaoxing discover", then "xiaoxing instance adopt --mode web --profile <name> --install-dir <dir> --executable <path>".',
+      )
     }
     let selected
     if (instanceId) {
@@ -2615,13 +2735,35 @@ export class GatewayManager {
     registry,
     dryRun = false,
   } = {}) {
-    const resolvedMode = mode === 'desktop' ? 'desktop' : 'web'
+    const validatedSetup = validateModeAndPort({ mode, port, channel })
+    const resolvedMode = validatedSetup.mode
+    const resolvedPort = resolvedMode === 'web' ? validatedSetup.port : null
     const resolvedDshHome = resolve(dshHome || process.env.DSH_HOME || join(homedir(), '.dsh'))
-    const resolvedProfile = profileName || (resolvedMode === 'desktop' ? 'desktop' : 'web')
     const resolvedId = instanceId || (resolvedMode === 'desktop' ? 'desktop-main' : 'web-main')
+    const wasInitialized = await this.store.isInitialized()
+    const preReg = wasInitialized ? await this.store.readRegistry() : null
+    const existingInstance = preReg?.instances?.[resolvedId] ?? null
+    const existingProfile = existingInstance ? (preReg?.profiles?.[existingInstance.profileId] ?? null) : null
+    const existingInstl = existingInstance ? (preReg?.installations?.[existingInstance.installationId] ?? null) : null
+
+    // S03: Preview and real execution share the exact same existing-instance policy.
+    // Reject unsupported in-place profile migration BEFORE previewing or installing!
+    const explicitProfile = typeof profileName === 'string' && profileName.trim() ? profileName.trim() : null
+    if (existingInstance && existingProfile && explicitProfile && explicitProfile !== existingProfile.name) {
+      throw makeError(
+        'PROFILE_MIGRATION_UNSUPPORTED',
+        `Instance "${resolvedId}" already uses profile "${existingProfile.name}" and cannot switch in-place to "${explicitProfile}". Keep "--profile ${existingProfile.name}" to maintain "${resolvedId}", or specify a new "--id <new-id>" for an independent instance.`,
+        {
+          instanceId: resolvedId,
+          currentProfile: existingProfile.name,
+          requestedProfile: explicitProfile,
+        },
+      )
+    }
+    const resolvedProfile = explicitProfile || existingProfile?.name || (resolvedMode === 'desktop' ? 'desktop' : 'web')
     const resolvedDisplayName = displayName || (resolvedMode === 'desktop' ? 'Xiaoxing DSH Desktop' : 'Xiaoxing DSH Web')
     const resolvedInstallDir = resolve(installDir || join(resolvedDshHome, 'xiaoxing', resolvedMode === 'desktop' ? 'dsh-desktop' : 'dsh-web'))
-    const dshTarget = resolveDshChannelTarget({ channel, version, mode: resolvedMode })
+    const dshTarget = resolveDshChannelTarget({ channel: validatedSetup.channel, version, mode: resolvedMode })
     const selectedPlugins = resolvePluginSelection(plugins, { skipGateway })
     const resolvedPluginPlan = []
     for (const pkgName of selectedPlugins) {
@@ -2631,6 +2773,7 @@ export class GatewayManager {
     const gatewayPlan = resolvedPluginPlan.find(p => p.packageName === '@xiaoxing/gateway') ?? null
 
     const steps = []
+    const compatibilityWarnings = []
     let manifestArtifact = null
     let requestedVersion = dshTarget.requestedVersion
     let manifestPlugins = {}
@@ -2662,8 +2805,21 @@ export class GatewayManager {
       }
     }
 
+    // S05: Surface engines.dsh compatibility warnings consistently in CLI preview and setup!
+    if (requestedVersion && /^\d+\.\d+\.\d+/u.test(requestedVersion) && resolvedPluginPlan.length > 0) {
+      const compat = checkDshCompatibility(requestedVersion, '^0.3.0-rc.4')
+      if (!compat.compatible) {
+        compatibilityWarnings.push({
+          code: 'DSH_PLUGIN_INCOMPATIBLE',
+          targetVersion: requestedVersion,
+          requiredRange: '^0.3.0-rc.4',
+          plugins: resolvedPluginPlan.map(p => p.packageName),
+          message: `DSH ${requestedVersion} does not satisfy Xiaoxing plugin engines.dsh (^0.3.0-rc.4); plugin installation or loading may be blocked (${compat.reason}).`,
+        })
+      }
+    }
+
     // Step 1: Initialize standalone state store (skip disk writes on dry-run if uninitialized)
-    const wasInitialized = await this.store.isInitialized()
     if (!dryRun) {
       await this.init()
     }
@@ -2727,6 +2883,24 @@ export class GatewayManager {
     steps.push({ step: 'install_dsh', status: dryRun ? 'preview' : 'ok', mode: resolvedMode, channel: dshTarget.channel, ...dshResult })
 
     if (dryRun) {
+      const existingInstanceDiff = existingInstance
+        ? {
+          instanceId: resolvedId,
+          updatingExisting: true,
+          before: {
+            version: existingInstl?.version ?? existingInstance.runtimeMeta?.lastKnownVersion ?? 'unknown',
+            installDir: existingInstl?.installDir ?? null,
+            profileName: existingProfile?.name ?? null,
+            port: existingInstance.launchConfig?.port ?? null,
+          },
+          after: {
+            version: dshResult.version,
+            installDir: dshResult.installDir ?? resolvedInstallDir,
+            profileName: resolvedProfile,
+            port: resolvedPort,
+          },
+        }
+        : null
       steps.push({
         step: 'register_instance',
         status: 'preview',
@@ -2736,7 +2910,8 @@ export class GatewayManager {
         profileName: resolvedProfile,
         dshHome: resolvedDshHome,
         host,
-        port,
+        port: resolvedPort,
+        updatingExisting: Boolean(existingInstance),
       })
       if (resolvedMode === 'web' && resolvedProfile !== 'web' && !(await pathExists(join(resolvedDshHome, 'profiles', resolvedProfile, 'package.json')))) {
         steps.push({
@@ -2772,6 +2947,8 @@ export class GatewayManager {
         mode: resolvedMode,
         channel: dshTarget.channel,
         steps,
+        compatibilityWarnings,
+        ...(existingInstanceDiff ? { existingInstanceDiff } : {}),
         plannedInstance: {
           id: resolvedId,
           displayName: resolvedDisplayName,
@@ -2782,7 +2959,7 @@ export class GatewayManager {
           installDir: dshResult.installDir ?? resolvedInstallDir,
           version: dshResult.version,
           host,
-          port,
+          port: resolvedPort,
         },
         plannedPlugins: resolvedPluginPlan,
         autoUpgradePlugins: typeof autoUpdatePlugins === 'boolean' ? autoUpdatePlugins : undefined,
@@ -2809,7 +2986,7 @@ export class GatewayManager {
         }
         if (resolvedMode === 'web') {
           inst.launchConfig.host = host
-          inst.launchConfig.port = port
+          inst.launchConfig.port = resolvedPort
         }
         inst.runtimeMeta.lastKnownVersion = dshResult.version || inst.runtimeMeta.lastKnownVersion
         return reg
@@ -2830,7 +3007,7 @@ export class GatewayManager {
         cliPath: dshResult.cliPath ?? dshResult.executablePath ?? null,
         version: dshResult.version || 'unknown',
         host,
-        port,
+        port: resolvedPort,
       })
     }
     steps.push({ step: 'register_instance', status: 'ok', instanceId: registered.instance.id, updatedExisting: Boolean(registered.updatedExisting) })
@@ -3878,7 +4055,10 @@ export class GatewayManager {
     const tasks = await this.store.listTasks(15)
     const events = await this.store.readEvents({ limit: 50, instanceId: diag.instanceId })
     const settings = await this.store.readSettings()
-    const redactPathCandidates = settings.redactPathsInReports
+    const shouldRedactPaths = typeof extra.redactPaths === 'boolean'
+      ? extra.redactPaths
+      : Boolean(settings.redactPathsInReports)
+    const redactPathCandidates = shouldRedactPaths
       ? [
         this.store.stateDir,
         target?.profile?.profileDir,
@@ -3901,14 +4081,31 @@ export class GatewayManager {
       recentEvents: events,
     }, {
       redactPaths: redactPathCandidates,
-      redactUserPaths: Boolean(settings.redactPathsInReports),
+      redactUserPaths: shouldRedactPaths,
     })
   }
 
   // --- Backups ---
 
-  async createBackup(instanceId, { reason = 'manual backup' } = {}) {
+  async createBackup(instanceId, { reason = 'manual backup', dryRun = false } = {}) {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: true })
+    if (dryRun) {
+      const wouldCopy = []
+      for (const rel of PROFILE_CONFIG_SNAPSHOT_PATHS) {
+        if (await pathExists(join(target.profile.profileDir, rel))) {
+          wouldCopy.push(rel)
+        }
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        instanceId: target.instance.id,
+        targetRoot: target.profile.profileDir,
+        reason,
+        wouldCopy,
+        protectedExcluded: ['sessions/', 'workspaces/', 'personas/', 'memory/', '.credentials.yaml'],
+      }
+    }
     const snap = await createScopedSnapshot(this.store, {
       scope: 'instance-config',
       targetRoot: target.profile.profileDir,
@@ -3927,12 +4124,57 @@ export class GatewayManager {
     return { ok: true, snapshot: snap }
   }
 
-  async listBackups() {
+  async listBackups({ instanceId = null } = {}) {
     const snapshots = await this.store.listSnapshots(50)
+    if (instanceId) {
+      const reg = await this.store.readRegistry()
+      if (Object.keys(reg.instances).length > 0 && !reg.instances[instanceId]) {
+        throw makeError('INSTANCE_NOT_FOUND', `Unknown instance "${instanceId}". Available: ${Object.keys(reg.instances).join(', ')}`)
+      }
+      return { ok: true, instanceId, snapshots: snapshots.filter(s => s.instanceId === instanceId) }
+    }
     return { ok: true, snapshots }
   }
 
-  async restoreBackup(snapshotId, { dryRun = false } = {}) {
+  async restoreBackup(snapshotId, { dryRun = false, instanceId = null, confirmed = false, requireConfirmation = false } = {}) {
+    const meta = await this.store.readSnapshotMetadata(snapshotId)
+    if (!meta) {
+      throw makeError('SNAPSHOT_NOT_FOUND', `Snapshot "${snapshotId}" not found`)
+    }
+    // S02: Strictly verify target instance matches snapshot ownership in BOTH preview and execution!
+    if (instanceId) {
+      await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: false })
+      if (meta.instanceId && meta.instanceId !== instanceId) {
+        throw makeError(
+          'SNAPSHOT_INSTANCE_MISMATCH',
+          `Snapshot "${snapshotId}" belongs to instance "${meta.instanceId}", not "${instanceId}". Refusing to restore across instances.`,
+          { snapshotId, snapshotInstanceId: meta.instanceId, requestedInstanceId: instanceId },
+        )
+      }
+    } else {
+      const reg = await this.store.readRegistry()
+      const allIds = Object.keys(reg.instances)
+      if (allIds.length > 1 && !meta.instanceId) {
+        throw makeError(
+          'INSTANCE_REQUIRED',
+          `Snapshot "${snapshotId}" has no recorded instance owner and multiple instances exist (${allIds.join(', ')}). Pass --instance <id> explicitly.`,
+          { availableInstances: allIds },
+        )
+      }
+    }
+    if (!dryRun && requireConfirmation && !confirmed) {
+      const preview = await restoreScopedSnapshot(this.store, snapshotId, { dryRun: true })
+      throw makeError(
+        'CONFIRMATION_REQUIRED',
+        `Restoring snapshot "${snapshotId}" will overwrite scoped config files for instance "${meta.instanceId ?? instanceId ?? 'unknown'}" (${(preview.wouldRestore ?? []).join(', ') || 'none'}) while preserving user data. Re-run with --yes to confirm.`,
+        {
+          snapshotId,
+          instanceId: meta.instanceId ?? instanceId ?? null,
+          wouldRestore: preview.wouldRestore ?? [],
+          requiresRestart: true,
+        },
+      )
+    }
     const res = await restoreScopedSnapshot(this.store, snapshotId, { dryRun })
     if (!dryRun && res.ok) {
       await this.store.appendEvent({
@@ -4027,9 +4269,16 @@ export class GatewayManager {
   /**
    * Resume a queued or dead-holder running external task safely via one-shot runner reentry.
    */
-  async resumeStalledTask(taskId, { dryRun = false, executeInline = false } = {}) {
+  async resumeStalledTask(taskId, { instanceId = null, dryRun = false, executeInline = false } = {}) {
     const task = await this.store.getTask(taskId)
     if (!task) throw makeError('TASK_NOT_FOUND', `Task "${taskId}" not found`)
+    if (instanceId && task.instanceId && task.instanceId !== instanceId) {
+      throw makeError(
+        'TASK_INSTANCE_MISMATCH',
+        `Task "${taskId}" belongs to instance "${task.instanceId}", not "${instanceId}". Refusing to resume across instances.`,
+        { taskId, taskInstanceId: task.instanceId, requestedInstanceId: instanceId },
+      )
+    }
     if (task.status === 'succeeded' || task.status === 'failed') {
       return { ok: task.status === 'succeeded', alreadyFinished: true, taskId, task }
     }

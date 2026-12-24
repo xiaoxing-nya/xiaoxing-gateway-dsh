@@ -133,6 +133,14 @@ window.__ModuleLoader__.load({
       'overview.restart': 'Restart instance',
       'overview.stop': 'Stop instance',
       'overview.confirmAction': 'Confirm disruption and dispatch task',
+      'overview.confirmRestart': 'Restart {instanceId}',
+      'overview.confirmStop': 'Stop {instanceId}',
+      'overview.stopServerHint': 'Run on the server hosting DSH ({os}/{arch}): {cmd}',
+      'overview.stalledTitle': 'Instance reachable; previous {kind} was interrupted',
+      'overview.stalledBody': 'The external runner exited before verification completed. Continuing may briefly restart {instanceId} and disconnect this page.',
+      'overview.previewRecovery': 'Preview repair plan',
+      'overview.viewTasks': 'View task details',
+      'overview.tasksCheckedAt': 'Last checked: {time}',
       'overview.waitForIdleRestart': 'Wait until idle & restart',
       'overview.restartNow': 'Restart now (interrupt active turns)',
       'overview.busyAgentsNotice': '{count} active session(s) are currently running.',
@@ -198,8 +206,8 @@ window.__ModuleLoader__.load({
       'plugins.title': 'Xiaoxing suite plugins',
       'plugins.note': 'Only @xiaoxing/* packages are managed here. Non-Xiaoxing plugins remain under DSH native Plugins.',
       'plugins.nonXiaoxingCount': 'Non-Xiaoxing bundles in this profile (not managed here):',
-      'plugins.installLabel': 'Install @xiaoxing/* package or local artifact path',
-      'plugins.installPlaceholder': '@xiaoxing/persona-manager or /path/to/package.tgz',
+      'plugins.installLabel': 'Install @xiaoxing/* package or artifact path on the DSH host',
+      'plugins.installPlaceholder': '@xiaoxing/persona-manager or /path/on/dsh-host/package.tgz',
       'plugins.installBtn': 'Install',
       'plugins.enable': 'Enable',
       'plugins.disable': 'Disable',
@@ -207,7 +215,17 @@ window.__ModuleLoader__.load({
       'plugins.selfUpdate': 'Self-update (external task)',
       'plugins.rollback': 'Rollback',
       'plugins.uninstall': 'Uninstall',
-      'plugins.rollbackPlaceholder': 'Target version or .tgz path',
+      'plugins.rollbackPlaceholder': 'Target version or .tgz path on DSH host',
+      'plugins.confirmDisableGateway': 'Confirm disable @xiaoxing/gateway',
+      'plugins.disableGatewayWarn': 'Disabling @xiaoxing/gateway closes this settings page and unregisters {count} managed command(s). Re-enable later in Plugins -> Installed -> @xiaoxing/gateway.',
+      'plugins.selfUpdatePreviewDetail': 'Update @xiaoxing/gateway ({current} -> {target}) on {instanceId}. Active sessions will briefly disconnect.',
+      'plugins.selfRollbackPreviewDetail': 'Roll back @xiaoxing/gateway ({current} -> {target}) on {instanceId}. Active sessions will briefly disconnect.',
+      'plugins.confirmSelfUpdate': 'Confirm self-update',
+      'plugins.confirmSelfRollback': 'Confirm rollback',
+      'plugins.selfRollbackDispatched': 'Gateway rollback handed off to external task {taskId} ({target}).',
+      'plugins.rollbackVerifiedBtn': 'Roll back to last verified ({target})',
+      'plugins.interruptedUpdateBanner': 'A previous @xiaoxing/gateway update task ({taskId}) was interrupted. Review or resume it in Diagnostics before queuing another update.',
+      'plugins.boundaryDetails': 'Management scope & non-Xiaoxing plugins ({count} unmanaged)',
       'plugins.compatible': 'Compatible',
       'plugins.incompatible': 'Incompatible',
       'plugins.enginesRange': 'engines.dsh: {range}',
@@ -258,10 +276,32 @@ window.__ModuleLoader__.load({
       'commands.resetDone': 'Reset {commandKey} to defaults.',
       'commands.pruned': 'Pruned orphan override {commandKey}.',
       'commands.empty': 'No managed commands match the current filter.',
+      'commands.noCommands': 'No managed commands are registered in this profile yet.',
+      'commands.reloadBtn': 'Reload commands',
+      'commands.clearFilters': 'Clear filters',
+      'commands.livePreview': 'Slash preview: {preview}',
+      'commands.inlineNameInvalid': 'Must start with a lowercase ASCII letter and use only a-z, 0-9, "_", "-".',
+      'commands.inlineNameConflict': 'Conflicts with existing command /{name} ({source}).',
+      'commands.inlineAliasInvalid': 'Invalid alias(es): {aliases}. Aliases must start with a lowercase ASCII letter (a-z, 0-9, "_", "-") and be separated by ASCII commas.',
+      'commands.inlineAliasConflict': 'Alias conflict: {conflicts}. {partialNote}',
+      'commands.inlineAliasPartialOn': 'Partial aliases are enabled, so non-conflicting aliases can still activate.',
+      'commands.inlineAliasPartialOff': 'Partial aliases are disabled, so saving will be rejected while any alias conflicts.',
       'diag.title': 'On-demand diagnostics & safe repair',
       'diag.quickCheck': 'Quick check',
       'diag.fullCheck': 'Full check',
-      'diag.exportReport': 'Export redacted report',
+      'diag.exportReport': 'Generate diagnostic report',
+      'diag.redactPathsForExport': 'Hide local paths & usernames in this report',
+      'diag.downloadJson': 'Download JSON',
+      'diag.clipboardFallback': 'Clipboard unavailable; copy the report text below or click Download JSON.',
+      'diag.reportScopeNote': 'Redacts tokens, API keys, and secrets{pathsNote}.',
+      'diag.reportScopePaths': ', plus local paths and usernames',
+      'diag.passedChecksSummary': 'Passed checks ({count})',
+      'diag.techDetails': 'Technical details',
+      'diag.repairDispatched': 'Repair task {taskId} dispatched; awaiting execution and verification.',
+      'diag.restoreScopeNote': 'Preserves user sessions, workspaces, personas, and credentials. Restoring a config snapshot does not roll back plugin binary versions.',
+      'diag.findingTitle.DIAG_STALLED_TASK': 'External task interrupted (runner exited)',
+      'diag.findingTitle.DIAG_INSTANCE_UNHEALTHY': 'Instance health requires attention',
+      'diag.findingTitle.DIAG_WEB_PROFILE_MISSING_WEB_APP': 'Web profile is missing @deepseek-ai/dsh-web-app',
       'diag.createBackup': 'Create scoped backup',
       'diag.healthy': 'No errors detected',
       'diag.issuesFound': 'Attention needed',
@@ -360,6 +400,15 @@ window.__ModuleLoader__.load({
       'settings.allowPartialAliases': 'Allow primary activation when only an alias conflicts',
       'settings.showImDisclaimer': 'Show third-party IM interception notice',
       'settings.saved': 'Settings saved.',
+      'settings.unsavedBadge': 'Unsaved changes',
+      'settings.discardChanges': 'Discard changes',
+      'settings.noChanges': 'No changes to save.',
+      'settings.partialSave': 'Saved: {saved}. Failed: {failed} ({reason}). Previous setting kept for failed item(s).',
+      'settings.group.commandPreferences': 'Command preferences',
+      'settings.group.managerSettings': 'Backup & log settings',
+      'settings.group.autostart': 'OS autostart',
+      'settings.invalidBackupRetention': 'Backup retention count must be an integer between 1 and 100.',
+      'settings.invalidLogRetention': 'Audit log line limit must be an integer between 50 and 10000.',
       'err.cmd.command_name_empty': 'Command name cannot be empty and must not start with "/".',
       'err.cmd.command_name_leading_slash': 'Command name "{value}" must not include a leading "/".',
       'err.cmd.command_name_whitespace': 'Command name "{value}" cannot contain whitespace or prefilled arguments.',
@@ -469,6 +518,14 @@ window.__ModuleLoader__.load({
       'overview.restart': '重启当前实例',
       'overview.stop': '停止当前实例',
       'overview.confirmAction': '确认中断影响并交由外部任务执行',
+      'overview.confirmRestart': '重启 {instanceId}',
+      'overview.confirmStop': '停止 {instanceId}',
+      'overview.stopServerHint': '请在运行 DSH 的服务器（{os}/{arch}）上执行：{cmd}',
+      'overview.stalledTitle': '实例可访问，上次{kind}中断',
+      'overview.stalledBody': '外部执行进程已退出，目标是否生效仍需核验。继续处理可能短暂重启 {instanceId} 并断开当前页面。',
+      'overview.previewRecovery': '预览修复方案',
+      'overview.viewTasks': '查看任务详情',
+      'overview.tasksCheckedAt': '上次检查：{time}',
       'overview.waitForIdleRestart': '等待空闲后重启',
       'overview.restartNow': '立即重启（可能中断当前任务）',
       'overview.busyAgentsNotice': '当前有 {count} 个会话正在运行任务。',
@@ -534,8 +591,8 @@ window.__ModuleLoader__.load({
       'plugins.title': '小星系列插件管理',
       'plugins.note': '仅管理 @xiaoxing/* 插件；非小星插件不在此接管，请前往 DSH 原生插件页管理。',
       'plugins.nonXiaoxingCount': '本 Profile 中的非小星插件数量（未接管）：',
-      'plugins.installLabel': '安装 @xiaoxing/* 插件或本地制品路径',
-      'plugins.installPlaceholder': '@xiaoxing/persona-manager 或本地 .tgz / 目录路径',
+      'plugins.installLabel': '安装 @xiaoxing/* 插件或 DSH 服务器上的制品路径',
+      'plugins.installPlaceholder': '@xiaoxing/persona-manager 或运行 DSH 的服务器上的 .tgz / 目录路径',
       'plugins.installBtn': '安装',
       'plugins.enable': '启用',
       'plugins.disable': '禁用',
@@ -543,7 +600,17 @@ window.__ModuleLoader__.load({
       'plugins.selfUpdate': '自更新（外部任务）',
       'plugins.rollback': '回退',
       'plugins.uninstall': '卸载',
-      'plugins.rollbackPlaceholder': '目标版本号或本地 .tgz 路径',
+      'plugins.rollbackPlaceholder': '目标版本号或运行 DSH 的服务器上的 .tgz 路径',
+      'plugins.confirmDisableGateway': '确认禁用小星网关',
+      'plugins.disableGatewayWarn': '禁用小星网关后，本设置页与 {count} 条托管命令将一并退出。如需恢复，请前往「插件 → 已安装插件 → 小星网关」重新启用。',
+      'plugins.selfUpdatePreviewDetail': '将在实例 {instanceId} 上更新小星网关（{current} → {target}），期间当前页面会短暂断开。',
+      'plugins.selfRollbackPreviewDetail': '将在实例 {instanceId} 上回退小星网关（{current} → {target}），期间当前页面会短暂断开。',
+      'plugins.confirmSelfUpdate': '确认执行自更新',
+      'plugins.confirmSelfRollback': '确认执行回退',
+      'plugins.selfRollbackDispatched': '网关回退已交由外部任务 {taskId} 执行（目标：{target}）。',
+      'plugins.rollbackVerifiedBtn': '回退到最近已验证版本（{target}）',
+      'plugins.interruptedUpdateBanner': '检测到上次小星网关更新任务（{taskId}）已中断，建议先前往“诊断与修复”核对或恢复原任务，避免重复发起自更新。',
+      'plugins.boundaryDetails': '管理边界与非小星插件说明（{count} 个未接管）',
       'plugins.compatible': '版本兼容',
       'plugins.incompatible': '版本不兼容',
       'plugins.enginesRange': '兼容声明：{range}',
@@ -594,10 +661,32 @@ window.__ModuleLoader__.load({
       'commands.resetDone': '已将 {commandKey} 恢复为默认配置。',
       'commands.pruned': '已清理遗留配置 {commandKey}。',
       'commands.empty': '没有匹配当前筛选条件的托管命令。',
+      'commands.noCommands': '当前 Profile 尚未注册托管命令。',
+      'commands.reloadBtn': '重新读取命令',
+      'commands.clearFilters': '清空筛选',
+      'commands.livePreview': '生效预览：{preview}',
+      'commands.inlineNameInvalid': '须以小写英文字母开头，仅允许小写字母、数字、"_" 或 "-"。',
+      'commands.inlineNameConflict': '与现有命令 /{name}（{source}）重名。',
+      'commands.inlineAliasInvalid': '无效别名：{aliases}。别名须以小写英文字母开头（仅允许 a-z、0-9、"_"、"-"），多个别名请用英文逗号分隔。',
+      'commands.inlineAliasConflict': '别名冲突：{conflicts}。{partialNote}',
+      'commands.inlineAliasPartialOn': '当前允许别名部分生效，未冲突的别名仍可正常注册。',
+      'commands.inlineAliasPartialOff': '当前已关闭别名部分生效，存在任意别名冲突时保存将被拒绝。',
       'diag.title': '按需诊断与安全修复',
       'diag.quickCheck': '快速检查',
       'diag.fullCheck': '完整检查',
-      'diag.exportReport': '导出脱敏报告',
+      'diag.exportReport': '生成诊断报告',
+      'diag.redactPathsForExport': '本次报告隐藏本机路径与用户名',
+      'diag.downloadJson': '下载 JSON',
+      'diag.clipboardFallback': '剪贴板不可用，请手动复制下方报告内容或点击“下载 JSON”。',
+      'diag.reportScopeNote': '自动脱敏 Token、API Key 与密钥{pathsNote}。',
+      'diag.reportScopePaths': '及本机路径与用户名',
+      'diag.passedChecksSummary': '已通过检查项（{count} 项）',
+      'diag.techDetails': '技术详情',
+      'diag.repairDispatched': '已提交修复任务 {taskId}，等待执行与运行验证。',
+      'diag.restoreScopeNote': '不会修改会话、工作区、人格与凭据；注意：恢复配置快照不会回退插件程序版本。',
+      'diag.findingTitle.DIAG_STALLED_TASK': '一次性外部任务中断（执行进程已退出）',
+      'diag.findingTitle.DIAG_INSTANCE_UNHEALTHY': '实例运行健康状态异常',
+      'diag.findingTitle.DIAG_WEB_PROFILE_MISSING_WEB_APP': 'Web Profile 缺少 @deepseek-ai/dsh-web-app',
       'diag.createBackup': '创建配置快照',
       'diag.healthy': '未发现错误',
       'diag.issuesFound': '存在待处理项',
@@ -696,6 +785,15 @@ window.__ModuleLoader__.load({
       'settings.allowPartialAliases': '仅别名冲突时允许主命令先正常生效',
       'settings.showImDisclaimer': '在命令页显示第三方 IM 本地拦截提示',
       'settings.saved': '设置已保存。',
+      'settings.unsavedBadge': '有未保存更改',
+      'settings.discardChanges': '放弃更改',
+      'settings.noChanges': '当前没有待保存的更改。',
+      'settings.partialSave': '已保存：{saved}；未生效：{failed}（{reason}），仍沿用原策略。',
+      'settings.group.commandPreferences': '命令偏好',
+      'settings.group.managerSettings': '备份与日志设置',
+      'settings.group.autostart': '系统自启动',
+      'settings.invalidBackupRetention': '快照保留数量须为 1–100 之间的整数。',
+      'settings.invalidLogRetention': '审计日志保留条数须为 50–10000 之间的整数。',
       'err.cmd.command_name_empty': '命令名不能为空，且不要包含前导 "/"。',
       'err.cmd.command_name_leading_slash': '命令名「{value}」不应包含前导 "/"，请直接输入名称。',
       'err.cmd.command_name_whitespace': '命令名「{value}」不能包含空格或预填参数。',
@@ -1048,86 +1146,144 @@ window.__ModuleLoader__.load({
         const [overview, setOverview] = React.useState(null)
         const [pendingAction, setPendingAction] = React.useState(null) // { action, disruptionPreview }
         const [tasks, setTasks] = React.useState([])
+        const [tasksCheckedAt, setTasksCheckedAt] = React.useState('')
 
         const [pluginsData, setPluginsData] = React.useState(null)
         const [installSpec, setInstallSpec] = React.useState('')
         const [rollbackSpecs, setRollbackSpecs] = React.useState({})
         const [pendingSelfUpdate, setPendingSelfUpdate] = React.useState(null)
+        const [pendingDisableGateway, setPendingDisableGateway] = React.useState(null)
 
         const [commandsData, setCommandsData] = React.useState(null)
+        const [loadingCommands, setLoadingCommands] = React.useState(false)
         const [cmdPluginFilter, setCmdPluginFilter] = React.useState('')
         const [cmdStatusFilter, setCmdStatusFilter] = React.useState('all')
         const [cmdSearch, setCmdSearch] = React.useState('')
         const [editingCmd, setEditingCmd] = React.useState(null) // { commandKey, enabled, name, aliasesText }
 
         const [diagData, setDiagData] = React.useState(null)
+        const [loadingDiag, setLoadingDiag] = React.useState(false)
         const [backups, setBackups] = React.useState([])
         const [repairPreview, setRepairPreview] = React.useState(null)
         const [restorePreview, setRestorePreview] = React.useState(null)
         const [reportJson, setReportJson] = React.useState(null)
+        const [reportRedactPaths, setReportRedactPaths] = React.useState(null) // null = follow saved setting
         const [copied, setCopied] = React.useState(false)
+        const [stopCmdCopied, setStopCmdCopied] = React.useState(false)
 
         const [settingsData, setSettingsData] = React.useState(null)
         const [settingsDraft, setSettingsDraft] = React.useState(null)
+        const [settingsBaseline, setSettingsBaseline] = React.useState(null)
+
+        const buildSettingsDraft = res => ({
+          autostartEnabled: Boolean(res?.autostartPolicy?.enabled),
+          autostartScope: res?.autostartPolicy?.scope ?? (res?.autostartCapabilities?.supportedScopes?.[0] || 'login'),
+          crashRecovery: res?.autostartPolicy?.crashRecovery ?? 'none',
+          autoUpgradePlugins: Boolean(res?.managerSettings?.autoUpgradePlugins),
+          backupRetentionCount: res?.managerSettings?.backupRetentionCount ?? 10,
+          logRetentionLines: res?.managerSettings?.logRetentionLines ?? 500,
+          redactPathsInReports: res?.managerSettings?.redactPathsInReports !== false,
+          allowPartialAliases: res?.commandPreferences?.allowPartialAliases !== false,
+          showImChannelDisclaimer: res?.commandPreferences?.showImChannelDisclaimer !== false,
+        })
+        const computeSettingsDirty = (draft, base) => {
+          if (!draft || !base) return { any: false, commandPreferences: false, managerSettings: false, autostart: false }
+          const commandPreferences = draft.allowPartialAliases !== base.allowPartialAliases
+            || draft.showImChannelDisclaimer !== base.showImChannelDisclaimer
+          const managerSettings = draft.autoUpgradePlugins !== base.autoUpgradePlugins
+            || Number(draft.backupRetentionCount) !== Number(base.backupRetentionCount)
+            || Number(draft.logRetentionLines) !== Number(base.logRetentionLines)
+            || draft.redactPathsInReports !== base.redactPathsInReports
+          const autostart = draft.autostartEnabled !== base.autostartEnabled
+            || draft.autostartScope !== base.autostartScope
+            || draft.crashRecovery !== base.crashRecovery
+          return { any: commandPreferences || managerSettings || autostart, commandPreferences, managerSettings, autostart }
+        }
+        const formatLocalTime = iso => {
+          if (!iso) return ''
+          try {
+            const dt = new Date(iso)
+            if (Number.isNaN(dt.getTime())) return String(iso)
+            return dt.toLocaleString(activeLocale.startsWith('zh') ? 'zh-CN' : undefined, { hour12: false, timeZoneName: 'short' })
+          } catch {
+            return String(iso)
+          }
+        }
+        const formatFindingTitle = f => {
+          const baseId = String(f?.id ?? '').split(':')[0]
+          const key = `diag.findingTitle.${baseId}`
+          const tr = t(key)
+          if (tr && tr !== key) return tr
+          return f?.title ?? ''
+        }
 
         async function loadOverview() {
           setBusy(true)
+          setPendingAction(null)
           const res = await rpc('getOverview')
           setBusy(false)
-          if (!res.ok) { setNotice({ tone: 'err', text: res.message }); return }
+          if (!res.ok) { setNotice({ tone: 'err', text: formatRpcError(res) }); return }
           setOverview(res)
           setTasks(Array.isArray(res.recentTasks) ? res.recentTasks : [])
+          setTasksCheckedAt(formatLocalTime(new Date().toISOString()))
         }
 
         async function loadPlugins() {
           setBusy(true)
+          setPendingSelfUpdate(null)
+          setPendingDisableGateway(null)
           const res = await rpc('listSuitePlugins')
           setBusy(false)
-          if (!res.ok) { setNotice({ tone: 'err', text: res.message }); return }
+          if (!res.ok) { setNotice({ tone: 'err', text: formatRpcError(res) }); return }
           setPluginsData(res)
         }
 
-        async function loadCommands() {
+        async function loadCommands(override = null) {
+          const pFilter = override && Object.hasOwn(override, 'pluginId') ? override.pluginId : cmdPluginFilter
+          const sFilter = override && Object.hasOwn(override, 'status') ? override.status : cmdStatusFilter
+          const rawSearch = override && Object.hasOwn(override, 'search') ? override.search : cmdSearch
+          const cleanSearch = String(rawSearch ?? '').trim().replace(/^\/+/u, '')
           setBusy(true)
+          setLoadingCommands(true)
           const res = await rpc('listCommands', {
-            ...(cmdPluginFilter ? { pluginId: cmdPluginFilter } : {}),
-            status: cmdStatusFilter,
-            ...(cmdSearch.trim() ? { search: cmdSearch.trim() } : {}),
+            ...(pFilter ? { pluginId: pFilter } : {}),
+            status: sFilter,
+            ...(cleanSearch ? { search: cleanSearch } : {}),
           })
           setBusy(false)
-          if (!res.ok) { setNotice({ tone: 'err', text: res.message }); return }
+          setLoadingCommands(false)
+          if (!res.ok) { setNotice({ tone: 'err', text: formatRpcError(res) }); return }
           setCommandsData(res)
         }
 
         async function loadDiagnostics(mode = 'quick') {
           setBusy(true)
+          setLoadingDiag(true)
+          setRepairPreview(null)
+          setRestorePreview(null)
           const [dRes, bRes] = await Promise.all([
             rpc('runDiagnostics', { mode }),
             rpc('listBackups'),
           ])
           setBusy(false)
-          if (!dRes.ok) setNotice({ tone: 'err', text: dRes.message })
+          setLoadingDiag(false)
+          if (!dRes.ok) setNotice({ tone: 'err', text: formatRpcError(dRes) })
           else setDiagData(dRes)
           if (bRes.ok) setBackups(Array.isArray(bRes.snapshots) ? bRes.snapshots : [])
         }
 
-        async function loadSettings() {
+        async function loadSettings({ preserveDirty = false } = {}) {
           setBusy(true)
           const res = await rpc('getSettings')
           setBusy(false)
-          if (!res.ok) { setNotice({ tone: 'err', text: res.message }); return }
+          if (!res.ok) { setNotice({ tone: 'err', text: formatRpcError(res) }); return }
+          const nextBase = buildSettingsDraft(res)
+          const isDirtyNow = preserveDirty && computeSettingsDirty(settingsDraft, settingsBaseline).any
           setSettingsData(res)
-          setSettingsDraft({
-            autostartEnabled: Boolean(res.autostartPolicy?.enabled),
-            autostartScope: res.autostartPolicy?.scope ?? (res.autostartCapabilities?.supportedScopes?.[0] || 'login'),
-            crashRecovery: res.autostartPolicy?.crashRecovery ?? 'none',
-            autoUpgradePlugins: Boolean(res.managerSettings?.autoUpgradePlugins),
-            backupRetentionCount: res.managerSettings?.backupRetentionCount ?? 10,
-            logRetentionLines: res.managerSettings?.logRetentionLines ?? 500,
-            redactPathsInReports: Boolean(res.managerSettings?.redactPathsInReports),
-            allowPartialAliases: res.commandPreferences?.allowPartialAliases !== false,
-            showImChannelDisclaimer: res.commandPreferences?.showImChannelDisclaimer !== false,
-          })
+          setSettingsBaseline(nextBase)
+          if (!isDirtyNow) {
+            setSettingsDraft(nextBase)
+          }
         }
 
         React.useEffect(() => {
@@ -1140,21 +1296,57 @@ window.__ModuleLoader__.load({
 
         React.useEffect(() => {
           setNotice(null)
+          setPendingAction(null)
+          setPendingSelfUpdate(null)
+          setPendingDisableGateway(null)
+          setRepairPreview(null)
+          setRestorePreview(null)
           if (tab === 'overview') void loadOverview()
           else if (tab === 'plugins') void loadPlugins()
           else if (tab === 'commands') void loadCommands()
           else if (tab === 'diagnostics') void loadDiagnostics('quick')
-          else if (tab === 'settings') void loadSettings()
+          else if (tab === 'settings') void loadSettings({ preserveDirty: true })
         }, [tab])
 
         function renderOverviewTab() {
           if (!overview) return h('div', { className: 'xxg-card' }, h('p', { className: 'xxg-hint' }, t('loading')))
           const st = overview.status ?? {}
+          const stalled = Array.isArray(overview.stalledTasks) && overview.stalledTasks.length > 0
+            ? overview.stalledTasks
+            : tasks.filter(tk => tk.status === 'running' && tk.holderAlive === false)
+          const topStalled = stalled[0] ?? null
+          const instLabel = overview.instance?.id ?? overview.instance?.displayName ?? 'instance'
           return h('div', { className: 'xxg-list' },
             !overview.standaloneManagerAvailable
               ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
                 h('strong', null, t('overview.managerAbsent')),
                 h('div', null, formatUnavailableReason(overview.unavailableReasonCode, overview.unavailableReason)),
+              )
+              : null,
+            topStalled
+              ? h('div', { className: 'xxg-banner xxg-bannerErr' },
+                h('strong', null, tf('overview.stalledTitle', { kind: labelEnum('task.kind', topStalled.kind) })),
+                h('div', { style: { marginTop: '4px' } }, tf('overview.stalledBody', { instanceId: instLabel })),
+                h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
+                  h('button', {
+                    type: 'button',
+                    className: 'xxg-btn xxg-btnPrimary',
+                    disabled: busy,
+                    onClick: async () => {
+                      setTab('diagnostics')
+                      setBusy(true)
+                      const pRes = await rpc('previewRepair', { repairActionId: `recover_task:${topStalled.taskId}` })
+                      setBusy(false)
+                      if (!pRes.ok) setNotice({ tone: 'err', text: formatRpcError(pRes) })
+                      else setRepairPreview({ repairActionId: `recover_task:${topStalled.taskId}`, preview: pRes.preview })
+                    },
+                  }, t('overview.previewRecovery')),
+                  h('button', {
+                    type: 'button',
+                    className: 'xxg-btn',
+                    onClick: () => setTab('diagnostics'),
+                  }, t('overview.viewTasks')),
+                ),
               )
               : null,
 
@@ -1235,6 +1427,26 @@ window.__ModuleLoader__.load({
               pendingAction
                 ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
                   h('div', null, formatDisruptionPreview(pendingAction)),
+                  pendingAction.action === 'stop' && pendingAction.disruptionPreview?.restartCommandHint
+                    ? h('div', { className: 'xxg-actions', style: { marginTop: '6px' } },
+                      h('span', { className: 'xxg-hint xxg-mono' }, tf('overview.stopServerHint', {
+                        os: pendingAction.disruptionPreview?.platform?.os ?? overview.platform?.os ?? 'host',
+                        arch: pendingAction.disruptionPreview?.platform?.arch ?? overview.platform?.arch ?? '',
+                        cmd: pendingAction.disruptionPreview.restartCommandHint,
+                      })),
+                      h('button', {
+                        type: 'button',
+                        className: 'xxg-btn',
+                        onClick: async () => {
+                          try {
+                            await navigator.clipboard.writeText(pendingAction.disruptionPreview.restartCommandHint)
+                            setStopCmdCopied(true)
+                            setTimeout(() => setStopCmdCopied(false), 1800)
+                          } catch {}
+                        },
+                      }, stopCmdCopied ? t('copied') : t('copy')),
+                    )
+                    : null,
                   pendingAction.disruptionPreview?.activity?.canDetect && pendingAction.disruptionPreview.activity.busyCount > 0
                     ? h('div', { className: 'xxg-hint', style: { marginTop: '4px' } }, tf('overview.busyAgentsNotice', { count: pendingAction.disruptionPreview.activity.busyCount }))
                     : (pendingAction.disruptionPreview?.activity?.canDetect === false
@@ -1267,7 +1479,7 @@ window.__ModuleLoader__.load({
                       : null,
                     h('button', {
                       type: 'button',
-                      className: pendingAction.action === 'restart' && pendingAction.disruptionPreview?.activity?.busyCount > 0 ? 'xxg-btn xxg-btnDanger' : 'xxg-btn xxg-btnPrimary',
+                      className: pendingAction.action === 'stop' || (pendingAction.action === 'restart' && pendingAction.disruptionPreview?.activity?.busyCount > 0) ? 'xxg-btn xxg-btnDanger' : 'xxg-btn xxg-btnPrimary',
                       disabled: busy,
                       onClick: async () => {
                         setBusy(true)
@@ -1278,10 +1490,17 @@ window.__ModuleLoader__.load({
                         else {
                           setNotice({ tone: 'ok', text: tf('overview.taskDispatched', { taskId: execRes.taskId, action: labelEnum('action', execRes.action) }) })
                           const tRes = await rpc('getTaskStatus')
-                          if (tRes.ok && Array.isArray(tRes.tasks)) setTasks(tRes.tasks)
+                          if (tRes.ok && Array.isArray(tRes.tasks)) {
+                            setTasks(tRes.tasks)
+                            setTasksCheckedAt(formatLocalTime(new Date().toISOString()))
+                          }
                         }
                       },
-                    }, pendingAction.action === 'restart' && pendingAction.disruptionPreview?.activity?.busyCount > 0 ? t('overview.restartNow') : t('overview.confirmAction')),
+                    }, pendingAction.action === 'stop'
+                      ? tf('overview.confirmStop', { instanceId: instLabel })
+                      : (pendingAction.disruptionPreview?.activity?.busyCount > 0
+                        ? t('overview.restartNow')
+                        : tf('overview.confirmRestart', { instanceId: instLabel }))),
                     h('button', { type: 'button', className: 'xxg-btn', onClick: () => setPendingAction(null) }, t('cancel')),
                   ),
                 )
@@ -1291,15 +1510,23 @@ window.__ModuleLoader__.load({
             h('div', { className: 'xxg-card' },
               h('div', { className: 'xxg-cardHead' },
                 h('h3', { className: 'xxg-cardTitle' }, t('overview.tasks')),
-                h('button', {
-                  type: 'button',
-                  className: 'xxg-btn',
-                  disabled: busy || !overview.standaloneManagerAvailable,
-                  onClick: async () => {
-                    const res = await rpc('getTaskStatus')
-                    if (res.ok && Array.isArray(res.tasks)) setTasks(res.tasks)
-                  },
-                }, t('overview.refreshTasks')),
+                h('div', { className: 'xxg-actions' },
+                  tasksCheckedAt ? h('span', { className: 'xxg-hint' }, tf('overview.tasksCheckedAt', { time: tasksCheckedAt })) : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'xxg-btn',
+                    disabled: busy || !overview.standaloneManagerAvailable,
+                    onClick: async () => {
+                      setBusy(true)
+                      const res = await rpc('getTaskStatus')
+                      setBusy(false)
+                      if (res.ok && Array.isArray(res.tasks)) {
+                        setTasks(res.tasks)
+                        setTasksCheckedAt(formatLocalTime(new Date().toISOString()))
+                      }
+                    },
+                  }, t('overview.refreshTasks')),
+                ),
               ),
               tasks.length === 0
                 ? h('p', { className: 'xxg-hint' }, t('none'))
@@ -1330,7 +1557,7 @@ window.__ModuleLoader__.load({
                 : h('div', { className: 'xxg-list' }, overview.recentEvents.map(ev =>
                   h('div', { key: ev.id, className: 'xxg-row' },
                     h('span', null, `[${labelEnum('event.category', ev.category)}] ${formatEventMessage(ev)}`),
-                    h('span', { className: 'xxg-hint xxg-mono' }, ev.timestamp),
+                    h('span', { className: 'xxg-hint xxg-mono' }, formatLocalTime(ev.timestamp)),
                   ),
                 )),
             ),
@@ -1340,63 +1567,83 @@ window.__ModuleLoader__.load({
         function renderPluginsTab() {
           if (!pluginsData) return h('div', { className: 'xxg-card' }, h('p', { className: 'xxg-hint' }, t('loading')))
           const list = pluginsData.plugins ?? []
+          const activeGwTask = (pluginsData.gatewayActiveTasks ?? [])[0] ?? null
+          const rp = pluginsData.gatewayRecoveryPoint ?? null
           return h('div', { className: 'xxg-list' },
-            h('div', { className: 'xxg-banner' },
-              h('div', null, t('plugins.note')),
-              h('div', { className: 'xxg-hint' }, `${t('plugins.nonXiaoxingCount')} ${pluginsData.nonXiaoxingCount ?? 0}`),
-            ),
-            h('div', { className: 'xxg-card' },
-              h('label', { className: 'xxg-label' }, t('plugins.installLabel')),
-              h('div', { className: 'xxg-actions' },
-                h('input', {
-                  type: 'text',
-                  className: 'xxg-input',
-                  style: { flex: '1 1 180px', minWidth: 0 },
-                  value: installSpec,
-                  placeholder: t('plugins.installPlaceholder'),
-                  onChange: e => setInstallSpec(e.target.value),
-                }),
-                h('button', {
-                  type: 'button',
-                  className: 'xxg-btn xxg-btnPrimary',
-                  disabled: busy || !installSpec.trim(),
-                  onClick: async () => {
-                    setBusy(true)
-                    const res = await rpc('manageSuitePlugin', { action: 'install', spec: installSpec.trim() })
-                    setBusy(false)
-                    if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
-                    else {
-                      const installedSpec = installSpec.trim()
-                      setInstallSpec('')
-                      setNotice({ tone: 'ok', text: tf('plugins.installed', { spec: installedSpec }) })
-                      await loadPlugins()
-                    }
-                  },
-                }, t('plugins.installBtn')),
-              ),
-            ),
+            activeGwTask
+              ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
+                h('div', null, tf('plugins.interruptedUpdateBanner', { taskId: activeGwTask.taskId })),
+                h('div', { className: 'xxg-actions', style: { marginTop: '6px' } },
+                  h('button', { type: 'button', className: 'xxg-btn', onClick: () => setTab('diagnostics') }, t('overview.previewRecovery')),
+                ),
+              )
+              : null,
+            pendingDisableGateway
+              ? h('div', { className: 'xxg-banner xxg-bannerErr' },
+                h('div', null, tf('plugins.disableGatewayWarn', {
+                  count: pendingDisableGateway.disruptionPreview?.affectedCommandCount ?? 0,
+                })),
+                h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
+                  h('button', { type: 'button', className: 'xxg-btn xxg-btnPrimary', onClick: () => setPendingDisableGateway(null) }, t('cancel')),
+                  h('button', {
+                    type: 'button',
+                    className: 'xxg-btn xxg-btnDanger',
+                    disabled: busy,
+                    onClick: async () => {
+                      setBusy(true)
+                      const res = await rpc('manageSuitePlugin', {
+                        action: 'disable',
+                        packageName: '@xiaoxing/gateway',
+                        confirmed: true,
+                      })
+                      setBusy(false)
+                      setPendingDisableGateway(null)
+                      if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
+                      else { setNotice({ tone: 'ok', text: tf('plugins.updated', { name: '@xiaoxing/gateway' }) }); await loadPlugins() }
+                    },
+                  }, t('plugins.confirmDisableGateway')),
+                ),
+              )
+              : null,
             pendingSelfUpdate
               ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
-                h('div', null, t('plugins.selfUpdatePreview')),
+                h('div', null, (() => {
+                  const plan = pendingSelfUpdate.disruptionPreview?.operationPlan ?? pendingSelfUpdate.disruptionPreview ?? {}
+                  const key = pendingSelfUpdate.action === 'rollback' ? 'plugins.selfRollbackPreviewDetail' : 'plugins.selfUpdatePreviewDetail'
+                  return tf(key, {
+                    instanceId: plan.instanceId ?? overview?.instance?.id ?? 'current',
+                    current: plan.currentVersion ?? 'current',
+                    target: plan.targetSpec ?? pendingSelfUpdate.spec ?? '(previous verified)',
+                  })
+                })()),
                 h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
                   h('button', {
                     type: 'button',
                     className: 'xxg-btn xxg-btnPrimary',
                     disabled: busy,
                     onClick: async () => {
+                      const plan = pendingSelfUpdate.disruptionPreview?.operationPlan ?? {}
+                      const canonicalSpec = plan.targetSpec ?? pendingSelfUpdate.spec
+                      const canonicalVersion = plan.targetVersion ?? pendingSelfUpdate.version
                       setBusy(true)
                       const res = await rpc('manageSuitePlugin', {
                         action: pendingSelfUpdate.action,
                         packageName: '@xiaoxing/gateway',
-                        spec: pendingSelfUpdate.spec,
+                        ...(canonicalSpec ? { spec: canonicalSpec } : {}),
+                        ...(canonicalVersion ? { version: canonicalVersion } : {}),
                         confirmed: true,
                       })
                       setBusy(false)
                       setPendingSelfUpdate(null)
                       if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
-                      else setNotice({ tone: 'ok', text: tf('plugins.selfUpdateDispatched', { taskId: res.taskId }) })
+                      else setNotice({
+                        tone: 'ok',
+                        text: pendingSelfUpdate.action === 'rollback'
+                          ? tf('plugins.selfRollbackDispatched', { taskId: res.taskId, target: canonicalSpec ?? canonicalVersion ?? '' })
+                          : tf('plugins.selfUpdateDispatched', { taskId: res.taskId }),
+                      })
                     },
-                  }, t('confirm')),
+                  }, pendingSelfUpdate.action === 'rollback' ? t('plugins.confirmSelfRollback') : t('plugins.confirmSelfUpdate')),
                   h('button', { type: 'button', className: 'xxg-btn', onClick: () => setPendingSelfUpdate(null) }, t('cancel')),
                 ),
               )
@@ -1429,9 +1676,26 @@ window.__ModuleLoader__.load({
                       className: 'xxg-btn',
                       disabled: busy,
                       onClick: async () => {
+                        const action = p.enabled ? 'disable' : 'enable'
+                        // 01: Disabling @xiaoxing/gateway itself MUST preview & require explicit confirmation!
+                        if (p.isGatewaySelf && action === 'disable') {
+                          setBusy(true)
+                          const prev = await rpc('manageSuitePlugin', {
+                            action: 'disable',
+                            packageName: p.name,
+                            confirmed: false,
+                          })
+                          setBusy(false)
+                          if (prev.requiresConfirmation) {
+                            setPendingDisableGateway(prev)
+                          } else if (!prev.ok) {
+                            setNotice({ tone: 'err', text: formatRpcError(prev) })
+                          }
+                          return
+                        }
                         setBusy(true)
                         const res = await rpc('manageSuitePlugin', {
-                          action: p.enabled ? 'disable' : 'enable',
+                          action,
                           packageName: p.name,
                           confirmed: true,
                         })
@@ -1460,23 +1724,40 @@ window.__ModuleLoader__.load({
                       style: { flex: '1 1 150px', minWidth: 0, maxWidth: '220px' },
                       placeholder: t('plugins.rollbackPlaceholder'),
                       value: rollbackSpecs[p.name] ?? '',
-                      onChange: e => setRollbackSpecs({ ...rollbackSpecs, [p.name]: e.target.value }),
+                      onChange: e => {
+                        setRollbackSpecs({ ...rollbackSpecs, [p.name]: e.target.value })
+                        if (p.isGatewaySelf && pendingSelfUpdate?.action === 'rollback') setPendingSelfUpdate(null)
+                      },
                     }),
                     h('button', {
                       type: 'button',
                       className: 'xxg-btn',
-                      disabled: busy || !(rollbackSpecs[p.name] ?? '').trim(),
+                      disabled: busy || (!(rollbackSpecs[p.name] ?? '').trim() && !(p.isGatewaySelf && rp?.spec)),
                       onClick: async () => {
                         const target = (rollbackSpecs[p.name] ?? '').trim()
+                        const isPathOrUrl = target.includes('/') || target.includes('\\') || target.endsWith('.tgz') || target.endsWith('.tar.gz')
                         setBusy(true)
-                        const res = await rpc('manageSuitePlugin', { action: 'rollback', packageName: p.name, spec: target.includes('/') || target.endsWith('.tgz') ? target : undefined, version: target.includes('/') || target.endsWith('.tgz') ? undefined : target, confirmed: !p.isGatewaySelf })
+                        const res = await rpc('manageSuitePlugin', {
+                          action: 'rollback',
+                          packageName: p.name,
+                          ...(target ? (isPathOrUrl ? { spec: target } : { version: target }) : {}),
+                          confirmed: !p.isGatewaySelf,
+                        })
                         setBusy(false)
                         if (res.previewOnly && res.requiresExternalTask) {
-                          setPendingSelfUpdate({ action: 'rollback', spec: target, disruptionPreview: res.disruptionPreview })
+                          const plan = res.disruptionPreview?.operationPlan ?? {}
+                          setPendingSelfUpdate({
+                            action: 'rollback',
+                            spec: plan.targetSpec ?? (target && isPathOrUrl ? target : undefined),
+                            version: plan.targetVersion ?? (target && !isPathOrUrl ? target : undefined),
+                            disruptionPreview: res.disruptionPreview,
+                          })
                         } else if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                         else { setNotice({ tone: 'ok', text: tf('plugins.rolledBack', { name: p.name }) }); await loadPlugins() }
                       },
-                    }, t('plugins.rollback')),
+                    }, !(rollbackSpecs[p.name] ?? '').trim() && p.isGatewaySelf && rp?.spec
+                      ? tf('plugins.rollbackVerifiedBtn', { target: rp.version || rp.spec })
+                      : t('plugins.rollback')),
                     !p.isGatewaySelf
                       ? h('button', {
                         type: 'button',
@@ -1486,7 +1767,7 @@ window.__ModuleLoader__.load({
                           setBusy(true)
                           const res = await rpc('manageSuitePlugin', { action: 'uninstall', packageName: p.name })
                           setBusy(false)
-                          if (!res.ok) setNotice({ tone: 'err', text: res.message })
+                          if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
                           else { setNotice({ tone: 'ok', text: tf('plugins.uninstalled', { name: p.name }) }); await loadPlugins() }
                         },
                       }, t('plugins.uninstall'))
@@ -1494,35 +1775,97 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               ),
+            h('div', { className: 'xxg-card' },
+              h('label', { className: 'xxg-label', htmlFor: 'xxg-install-spec' }, t('plugins.installLabel')),
+              h('div', { className: 'xxg-actions' },
+                h('input', {
+                  id: 'xxg-install-spec',
+                  type: 'text',
+                  className: 'xxg-input',
+                  style: { flex: '1 1 180px', minWidth: 0 },
+                  value: installSpec,
+                  placeholder: t('plugins.installPlaceholder'),
+                  onChange: e => setInstallSpec(e.target.value),
+                }),
+                h('button', {
+                  type: 'button',
+                  className: 'xxg-btn xxg-btnPrimary',
+                  disabled: busy || !installSpec.trim(),
+                  onClick: async () => {
+                    setBusy(true)
+                    const res = await rpc('manageSuitePlugin', { action: 'install', spec: installSpec.trim() })
+                    setBusy(false)
+                    if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
+                    else {
+                      const installedSpec = installSpec.trim()
+                      setInstallSpec('')
+                      setNotice({ tone: 'ok', text: tf('plugins.installed', { spec: installedSpec }) })
+                      await loadPlugins()
+                    }
+                  },
+                }, t('plugins.installBtn')),
+              ),
+            ),
+            h('details', { className: 'xxg-card' },
+              h('summary', { className: 'xxg-hint', style: { cursor: 'pointer' } }, tf('plugins.boundaryDetails', { count: pluginsData.nonXiaoxingCount ?? 0 })),
+              h('p', { className: 'xxg-hint', style: { marginTop: '6px' } }, t('plugins.note')),
+            ),
           )
         }
 
         function renderCommandsTab() {
-          const list = commandsData?.commands ?? []
+          if (loadingCommands && !commandsData) {
+            return h('div', { className: 'xxg-card' }, h('p', { className: 'xxg-hint' }, t('loading')))
+          }
+          const allCommands = commandsData?.commands ?? []
+          const searchNeedle = cmdSearch.trim().replace(/^\/+/u, '').toLowerCase()
+          const list = allCommands.filter(cmd => {
+            if (!searchNeedle) return true
+            const hay = [
+              cmd.commandKey,
+              cmd.pluginId,
+              cmd.effectiveName ?? '',
+              cmd.defaultName ?? '',
+              ...(cmd.effectiveAliases ?? []),
+              cmd.description ?? '',
+              ...Object.values(cmd.localizedDescription ?? {}),
+            ].join(' ').toLowerCase()
+            return hay.includes(searchNeedle)
+          })
           const plugins = commandsData?.plugins ?? []
           const showImBanner = commandsData?.preferences?.showImChannelDisclaimer !== false
+          const hasActiveFilter = Boolean(cmdPluginFilter || cmdStatusFilter !== 'all' || cmdSearch.trim())
 
           return h('div', { className: 'xxg-list' },
-            showImBanner ? h('div', { className: 'xxg-banner' }, t('commands.imDisclaimer')) : null,
             h('div', { className: 'xxg-card' },
               h('div', { className: 'xxg-grid' },
                 h('div', { className: 'xxg-field' },
-                  h('label', { className: 'xxg-label' }, t('commands.filterPlugin')),
+                  h('label', { className: 'xxg-label', htmlFor: 'xxg-cmd-filter-plugin' }, t('commands.filterPlugin')),
                   h('select', {
+                    id: 'xxg-cmd-filter-plugin',
                     className: 'xxg-select',
                     value: cmdPluginFilter,
-                    onChange: e => setCmdPluginFilter(e.target.value),
+                    onChange: e => {
+                      const val = e.target.value
+                      setCmdPluginFilter(val)
+                      void loadCommands({ pluginId: val })
+                    },
                   },
                     h('option', { value: '' }, t('commands.allPlugins')),
                     plugins.map(pl => h('option', { key: pl, value: pl }, pl)),
                   ),
                 ),
                 h('div', { className: 'xxg-field' },
-                  h('label', { className: 'xxg-label' }, t('commands.filterStatus')),
+                  h('label', { className: 'xxg-label', htmlFor: 'xxg-cmd-filter-status' }, t('commands.filterStatus')),
                   h('select', {
+                    id: 'xxg-cmd-filter-status',
                     className: 'xxg-select',
                     value: cmdStatusFilter,
-                    onChange: e => setCmdStatusFilter(e.target.value),
+                    onChange: e => {
+                      const val = e.target.value
+                      setCmdStatusFilter(val)
+                      void loadCommands({ status: val })
+                    },
                   },
                     h('option', { value: 'all' }, t('commands.statusAll')),
                     h('option', { value: 'active' }, t('commands.statusActive')),
@@ -1532,28 +1875,74 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('div', { className: 'xxg-field' },
-                  h('label', { className: 'xxg-label' }, t('commands.search')),
+                  h('label', { className: 'xxg-label', htmlFor: 'xxg-cmd-search' }, t('commands.search')),
                   h('input', {
+                    id: 'xxg-cmd-search',
                     type: 'text',
                     className: 'xxg-input',
                     value: cmdSearch,
                     placeholder: t('commands.searchPlaceholder'),
                     onChange: e => setCmdSearch(e.target.value),
+                    onKeyDown: e => {
+                      if (e.key === 'Enter') void loadCommands({ search: e.target.value })
+                    },
                   }),
                 ),
               ),
               h('div', { className: 'xxg-actions' },
-                h('button', { type: 'button', className: 'xxg-btn', disabled: busy, onClick: () => { void loadCommands() } }, t('refresh')),
+                h('button', { type: 'button', className: 'xxg-btn', disabled: busy, onClick: () => { void loadCommands() } }, t('commands.reloadBtn')),
+                hasActiveFilter
+                  ? h('button', {
+                    type: 'button',
+                    className: 'xxg-btn',
+                    disabled: busy,
+                    onClick: () => {
+                      setCmdPluginFilter('')
+                      setCmdStatusFilter('all')
+                      setCmdSearch('')
+                      void loadCommands({ pluginId: '', status: 'all', search: '' })
+                    },
+                  }, t('commands.clearFilters'))
+                  : null,
               ),
             ),
 
             list.length === 0
-              ? h('div', { className: 'xxg-card' }, h('p', { className: 'xxg-hint' }, t('commands.empty')))
+              ? h('div', { className: 'xxg-card' }, h('p', { className: 'xxg-hint' }, hasActiveFilter ? t('commands.empty') : t('commands.noCommands')))
               : list.map(cmd => {
                 const isEditing = editingCmd && editingCmd.commandKey === cmd.commandKey
                 const stateTone = cmd.registrationState === 'active' ? 'ok'
                   : (cmd.registrationState === 'partially_active' ? 'warn'
                     : (cmd.registrationState === 'conflict' ? 'err' : 'neutral'))
+                const nameRe = /^[a-z][a-z0-9_-]{0,31}$/u
+                const draftPrimary = isEditing ? editingCmd.name.trim() : ''
+                const draftAliases = isEditing ? editingCmd.aliasesText.split(',').map(s => s.trim()).filter(Boolean) : []
+                const inlineInvalid = isEditing && draftPrimary && !nameRe.test(draftPrimary)
+                const inlineConflictOwner = isEditing && draftPrimary && nameRe.test(draftPrimary)
+                  ? allCommands.find(other =>
+                    other.commandKey !== cmd.commandKey
+                    && other.effectiveEnabled
+                    && (other.effectiveName === draftPrimary || (other.effectiveAliases ?? []).includes(draftPrimary)),
+                  )
+                  : null
+                const invalidAliases = isEditing ? draftAliases.filter(a => !nameRe.test(a)) : []
+                const aliasConflicts = isEditing
+                  ? draftAliases
+                    .filter(a => nameRe.test(a))
+                    .map(a => {
+                      if (draftPrimary && a === draftPrimary) return `/${a} (${cmd.commandKey})`
+                      const owner = allCommands.find(other =>
+                        other.commandKey !== cmd.commandKey
+                        && other.effectiveEnabled
+                        && (other.effectiveName === a || (other.effectiveAliases ?? []).includes(a)),
+                      )
+                      return owner ? `/${a} (${owner.commandKey})` : null
+                    })
+                    .filter(Boolean)
+                  : []
+                const allowPartialAliases = commandsData?.preferences?.allowPartialAliases !== false
+                const primaryInputId = `xxg-cmd-primary-${cmd.commandKey.replace(/[^a-z0-9_-]/giu, '-')}`
+                const aliasesInputId = `xxg-cmd-aliases-${cmd.commandKey.replace(/[^a-z0-9_-]/giu, '-')}`
                 return h('div', { key: cmd.commandKey, className: 'xxg-card' },
                   h('div', { className: 'xxg-cardHead' },
                     h('div', null,
@@ -1595,8 +1984,9 @@ window.__ModuleLoader__.load({
                       ),
                       h('div', { className: 'xxg-grid' },
                         h('div', { className: 'xxg-field' },
-                          h('label', { className: 'xxg-label' }, t('commands.primaryName')),
+                          h('label', { className: 'xxg-label', htmlFor: primaryInputId }, t('commands.primaryName')),
                           h('input', {
+                            id: primaryInputId,
                             type: 'text',
                             className: 'xxg-input xxg-mono',
                             value: editingCmd.name,
@@ -1604,8 +1994,9 @@ window.__ModuleLoader__.load({
                           }),
                         ),
                         h('div', { className: 'xxg-field' },
-                          h('label', { className: 'xxg-label' }, t('commands.aliases')),
+                          h('label', { className: 'xxg-label', htmlFor: aliasesInputId }, t('commands.aliases')),
                           h('input', {
+                            id: aliasesInputId,
                             type: 'text',
                             className: 'xxg-input xxg-mono',
                             value: editingCmd.aliasesText,
@@ -1613,6 +2004,22 @@ window.__ModuleLoader__.load({
                           }),
                         ),
                       ),
+                      draftPrimary
+                        ? h('p', { className: 'xxg-hint xxg-mono' }, tf('commands.livePreview', {
+                          preview: [`/${draftPrimary}`, ...draftAliases.map(a => `/${a}`)].join(' · '),
+                        }))
+                        : null,
+                      inlineInvalid ? h('div', { className: 'xxg-banner xxg-bannerErr' }, t('commands.inlineNameInvalid')) : null,
+                      inlineConflictOwner ? h('div', { className: 'xxg-banner xxg-bannerWarn' }, tf('commands.inlineNameConflict', { name: draftPrimary, source: inlineConflictOwner.commandKey })) : null,
+                      invalidAliases.length > 0
+                        ? h('div', { className: 'xxg-banner xxg-bannerErr' }, tf('commands.inlineAliasInvalid', { aliases: invalidAliases.join(', ') }))
+                        : null,
+                      aliasConflicts.length > 0
+                        ? h('div', { className: 'xxg-banner xxg-bannerWarn' }, tf('commands.inlineAliasConflict', {
+                          conflicts: aliasConflicts.join(', '),
+                          partialNote: allowPartialAliases ? t('commands.inlineAliasPartialOn') : t('commands.inlineAliasPartialOff'),
+                        }))
+                        : null,
                       h('p', { className: 'xxg-hint' }, t('commands.aliasesHint')),
                       h('div', { className: 'xxg-actions' },
                         h('button', {
@@ -1683,12 +2090,33 @@ window.__ModuleLoader__.load({
                     ),
                 )
               }),
+            showImBanner ? h('div', { className: 'xxg-banner' }, t('commands.imDisclaimer')) : null,
           )
         }
 
         function renderDiagnosticsTab() {
+          if (loadingDiag && !diagData) {
+            return h('div', { className: 'xxg-card' }, h('p', { className: 'xxg-hint' }, t('loading')))
+          }
           const findings = diagData?.findings ?? []
           const checks = Array.isArray(diagData?.checks) ? diagData.checks : []
+          const attentionChecks = checks.filter(c => c.status !== 'pass')
+          const passedChecks = checks.filter(c => c.status === 'pass')
+          const effectiveReportRedactPaths = typeof reportRedactPaths === 'boolean'
+            ? reportRedactPaths
+            : (settingsDraft?.redactPathsInReports !== false)
+          const renderCheckRow = c => {
+            const tone = c.status === 'pass' ? 'ok' : (c.status === 'fail' ? 'err' : (c.status === 'warn' ? 'warn' : 'neutral'))
+            const titleKey = `diag.checkTitle.${c.id}`
+            const titleText = t(titleKey)
+            return h('div', { key: c.id, className: 'xxg-row' },
+              h('div', null,
+                h('div', null, titleText && titleText !== titleKey ? titleText : c.title),
+                h('div', { className: 'xxg-hint' }, formatCheckDetail(c)),
+              ),
+              h('span', { className: pillClass(tone) }, labelEnum('diag.checkStatus', c.status)),
+            )
+          }
           return h('div', { className: 'xxg-list' },
             h('div', { className: 'xxg-card' },
               h('div', { className: 'xxg-cardHead' },
@@ -1704,10 +2132,19 @@ window.__ModuleLoader__.load({
                   disabled: busy,
                   onClick: async () => {
                     setBusy(true)
-                    const res = await rpc('exportDiagnosticReport')
+                    const res = await rpc('exportDiagnosticReport', { redactPaths: effectiveReportRedactPaths })
                     setBusy(false)
                     if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
-                    else setReportJson(JSON.stringify(res.report, null, 2))
+                    else {
+                      setReportJson(JSON.stringify(res.report, null, 2))
+                      setTimeout(() => {
+                        try {
+                          if (typeof document !== 'undefined') {
+                            document.getElementById('xxg-report-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+                          }
+                        } catch {}
+                      }, 40)
+                    }
                   },
                 }, t('diag.exportReport')),
                 h('button', {
@@ -1723,31 +2160,20 @@ window.__ModuleLoader__.load({
                   },
                 }, t('diag.createBackup')),
               ),
+              h('label', { className: 'xxg-switch', style: { marginTop: '8px' } },
+                h('input', {
+                  type: 'checkbox',
+                  role: 'switch',
+                  'aria-checked': effectiveReportRedactPaths,
+                  checked: effectiveReportRedactPaths,
+                  onChange: e => setReportRedactPaths(e.target.checked),
+                }),
+                h('span', null, t('diag.redactPathsForExport')),
+              ),
+              h('p', { className: 'xxg-hint', style: { marginTop: '6px' } }, tf('diag.reportScopeNote', {
+                pathsNote: effectiveReportRedactPaths ? t('diag.reportScopePaths') : '',
+              })),
             ),
-
-            checks.length > 0
-              ? h('div', { className: 'xxg-card' },
-                h('div', { className: 'xxg-cardHead' },
-                  h('h3', { className: 'xxg-cardTitle' }, tf('diag.checksTitle', { mode: labelEnum('diag.mode', diagData?.mode || 'quick') })),
-                  h('span', { className: 'xxg-pill' }, tf('diag.checksSummary', {
-                    passed: diagData?.counts?.checksPassed ?? checks.filter(c => c.status === 'pass').length,
-                    total: diagData?.counts?.checksTotal ?? checks.length,
-                  })),
-                ),
-                h('div', { className: 'xxg-list' }, checks.map(c => {
-                  const tone = c.status === 'pass' ? 'ok' : (c.status === 'fail' ? 'err' : (c.status === 'warn' ? 'warn' : 'neutral'))
-                  const titleKey = `diag.checkTitle.${c.id}`
-                  const titleText = t(titleKey)
-                  return h('div', { key: c.id, className: 'xxg-row' },
-                    h('div', null,
-                      h('div', null, titleText && titleText !== titleKey ? titleText : c.title),
-                      h('div', { className: 'xxg-hint' }, formatCheckDetail(c)),
-                    ),
-                    h('span', { className: pillClass(tone) }, labelEnum('diag.checkStatus', c.status)),
-                  )
-                })),
-              )
-              : null,
 
             repairPreview
               ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
@@ -1764,7 +2190,12 @@ window.__ModuleLoader__.load({
                       setBusy(false)
                       setRepairPreview(null)
                       if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
-                      else { setNotice({ tone: 'ok', text: t('diag.repairApplied') }); await loadDiagnostics('full') }
+                      else if (res.dispatched && !res.alreadyFinished) {
+                        setNotice({ tone: 'ok', text: tf('diag.repairDispatched', { taskId: res.taskId ?? '' }) })
+                      } else {
+                        setNotice({ tone: 'ok', text: t('diag.repairApplied') })
+                        await loadDiagnostics('full')
+                      }
                     },
                   }, t('diag.applyRepair')),
                   h('button', { type: 'button', className: 'xxg-btn', onClick: () => setRepairPreview(null) }, t('cancel')),
@@ -1775,10 +2206,9 @@ window.__ModuleLoader__.load({
             findings.map(f =>
               h('div', { key: f.id, className: 'xxg-card' },
                 h('div', { className: 'xxg-cardHead' },
-                  h('strong', null, f.title),
+                  h('strong', null, formatFindingTitle(f)),
                   h('div', { className: 'xxg-actions' },
                     h('span', { className: pillClass(f.severity === 'error' ? 'err' : (f.severity === 'warning' ? 'warn' : 'neutral')) }, labelEnum('diag.severity', f.severity)),
-                    h('span', { className: 'xxg-pill xxg-mono' }, f.id),
                     f.cliOnly ? h('span', { className: pillClass('brand') }, t('diag.cliOnly')) : null,
                     f.requiresPrivilege ? h('span', { className: pillClass('warn') }, t('diag.requiresPrivilege')) : null,
                     f.requiresRestart ? h('span', { className: pillClass('warn') }, t('diag.requiresRestart')) : null,
@@ -1786,17 +2216,11 @@ window.__ModuleLoader__.load({
                 ),
                 h('p', { className: 'xxg-hint' }, f.impact),
                 h('p', { className: 'xxg-hint' }, f.recommendation),
-                f.evidence && Object.keys(f.evidence).length > 0
-                  ? h('p', { className: 'xxg-hint xxg-mono' }, `${t('diag.evidenceLabel')}: ${JSON.stringify(f.evidence)}`)
-                  : null,
-                f.nextCommand
-                  ? h('p', { className: 'xxg-hint xxg-mono' }, `${t('diag.nextCommandLabel')}: ${f.nextCommand}`)
-                  : null,
                 f.autoFixable && f.allowedForCaller && f.repairActionId
                   ? h('div', { className: 'xxg-actions' },
                     h('button', {
                       type: 'button',
-                      className: 'xxg-btn',
+                      className: 'xxg-btn xxg-btnPrimary',
                       disabled: busy,
                       onClick: async () => {
                         setBusy(true)
@@ -1808,11 +2232,40 @@ window.__ModuleLoader__.load({
                     }, t('diag.previewRepair')),
                   )
                   : null,
+                h('details', { style: { marginTop: '6px' } },
+                  h('summary', { className: 'xxg-hint', style: { cursor: 'pointer' } }, t('diag.techDetails')),
+                  h('p', { className: 'xxg-hint xxg-mono' }, `${f.id} · ${f.title}`),
+                  f.evidence && Object.keys(f.evidence).length > 0
+                    ? h('p', { className: 'xxg-hint xxg-mono' }, `${t('diag.evidenceLabel')}: ${JSON.stringify(f.evidence)}`)
+                    : null,
+                  f.nextCommand
+                    ? h('p', { className: 'xxg-hint xxg-mono' }, `${t('diag.nextCommandLabel')}: ${f.nextCommand}`)
+                    : null,
+                ),
               ),
             ),
 
-            reportJson
+            checks.length > 0
               ? h('div', { className: 'xxg-card' },
+                h('div', { className: 'xxg-cardHead' },
+                  h('h3', { className: 'xxg-cardTitle' }, tf('diag.checksTitle', { mode: labelEnum('diag.mode', diagData?.mode || 'quick') })),
+                  h('span', { className: 'xxg-pill' }, tf('diag.checksSummary', {
+                    passed: diagData?.counts?.checksPassed ?? passedChecks.length,
+                    total: diagData?.counts?.checksTotal ?? checks.length,
+                  })),
+                ),
+                attentionChecks.length > 0 ? h('div', { className: 'xxg-list' }, attentionChecks.map(renderCheckRow)) : null,
+                passedChecks.length > 0
+                  ? h('details', { open: attentionChecks.length === 0, style: { marginTop: attentionChecks.length > 0 ? '8px' : 0 } },
+                    h('summary', { className: 'xxg-hint', style: { cursor: 'pointer' } }, tf('diag.passedChecksSummary', { count: passedChecks.length })),
+                    h('div', { className: 'xxg-list', style: { marginTop: '6px' } }, passedChecks.map(renderCheckRow)),
+                  )
+                  : null,
+              )
+              : null,
+
+            reportJson
+              ? h('div', { id: 'xxg-report-card', className: 'xxg-card' },
                 h('div', { className: 'xxg-cardHead' },
                   h('h3', { className: 'xxg-cardTitle' }, t('diag.reportTitle')),
                   h('div', { className: 'xxg-actions' },
@@ -1824,9 +2277,30 @@ window.__ModuleLoader__.load({
                           await navigator.clipboard.writeText(reportJson)
                           setCopied(true)
                           setTimeout(() => setCopied(false), 1800)
-                        } catch {}
+                        } catch {
+                          setNotice({ tone: 'warn', text: t('diag.clipboardFallback') })
+                        }
                       },
                     }, copied ? t('copied') : t('copy')),
+                    h('button', {
+                      type: 'button',
+                      className: 'xxg-btn',
+                      onClick: () => {
+                        try {
+                          if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof document !== 'undefined') {
+                            const blob = new Blob([reportJson], { type: 'application/json;charset=utf-8' })
+                            const href = URL.createObjectURL(blob)
+                            const a = document.createElement('a')
+                            a.href = href
+                            a.download = `xiaoxing-gateway-report-${new Date().toISOString().replace(/[:.]/gu, '-')}.json`
+                            a.click()
+                            setTimeout(() => URL.revokeObjectURL(href), 1000)
+                          }
+                        } catch {
+                          setNotice({ tone: 'warn', text: t('diag.clipboardFallback') })
+                        }
+                      },
+                    }, t('diag.downloadJson')),
                     h('button', { type: 'button', className: 'xxg-btn', onClick: () => setReportJson(null) }, t('close')),
                   ),
                 ),
@@ -1842,6 +2316,7 @@ window.__ModuleLoader__.load({
                     snapshotId: restorePreview.snapshotId,
                     files: (restorePreview.wouldRestore ?? []).join(', ') || t('none'),
                   })),
+                  h('div', { className: 'xxg-hint', style: { marginTop: '4px' } }, t('diag.restoreScopeNote')),
                   h('div', { className: 'xxg-actions', style: { marginTop: '8px' } },
                     h('button', {
                       type: 'button',
@@ -1865,8 +2340,8 @@ window.__ModuleLoader__.load({
                 : backups.map(b =>
                   h('div', { key: b.snapshotId, className: 'xxg-row' },
                     h('div', null,
-                      h('div', { className: 'xxg-mono' }, b.snapshotId),
-                      h('div', { className: 'xxg-hint' }, `${b.reason ?? ''} · ${tf('diag.fileCount', { count: (b.copiedFiles ?? []).length })}`),
+                      h('div', null, `${b.reason || b.snapshotId} · ${tf('diag.fileCount', { count: (b.copiedFiles ?? []).length })}`),
+                      h('div', { className: 'xxg-hint xxg-mono' }, `${formatLocalTime(b.createdAt)} · ${b.snapshotId}`),
                     ),
                     h('button', {
                       type: 'button',
@@ -1891,8 +2366,14 @@ window.__ModuleLoader__.load({
           const supportedScopes = settingsData.autostartCapabilities?.supportedScopes ?? []
           const recoveryInfo = settingsData.autostartCapabilities?.crashRecoveryByScope?.[settingsDraft.autostartScope]
           const osRecoverySupported = Boolean(recoveryInfo?.supported)
+          const dirty = computeSettingsDirty(settingsDraft, settingsBaseline)
 
           return h('div', { className: 'xxg-list' },
+            dirty.any
+              ? h('div', { className: 'xxg-banner xxg-bannerWarn' },
+                h('strong', null, t('settings.unsavedBadge')),
+              )
+              : null,
             h('div', { className: 'xxg-card' },
               h('h3', { className: 'xxg-cardTitle' }, t('settings.autostartTitle')),
               !settingsData.standaloneManagerAvailable
@@ -1905,7 +2386,7 @@ window.__ModuleLoader__.load({
                       'aria-checked': settingsDraft.autostartEnabled,
                       disabled: supportedScopes.length === 0,
                       checked: settingsDraft.autostartEnabled,
-                      onChange: e => setSettingsDraft({ ...settingsDraft, autostartEnabled: e.target.checked }),
+                      onChange: e => setSettingsDraft(prev => ({ ...prev, autostartEnabled: e.target.checked })),
                     }),
                     h('span', null, t('settings.autostartEnable')),
                   ),
@@ -1916,7 +2397,7 @@ window.__ModuleLoader__.load({
                         h('select', {
                           className: 'xxg-select',
                           value: settingsDraft.autostartScope,
-                          onChange: e => setSettingsDraft({ ...settingsDraft, autostartScope: e.target.value, crashRecovery: 'none' }),
+                          onChange: e => setSettingsDraft(prev => ({ ...prev, autostartScope: e.target.value, crashRecovery: 'none' })),
                         }, supportedScopes.map(sc => h('option', { key: sc, value: sc }, sc === 'boot' ? t('settings.scopeBoot') : t('settings.scopeLogin')))),
                       ),
                       osRecoverySupported
@@ -1925,7 +2406,7 @@ window.__ModuleLoader__.load({
                           h('select', {
                             className: 'xxg-select',
                             value: settingsDraft.crashRecovery,
-                            onChange: e => setSettingsDraft({ ...settingsDraft, crashRecovery: e.target.value }),
+                            onChange: e => setSettingsDraft(prev => ({ ...prev, crashRecovery: e.target.value })),
                           },
                             h('option', { value: 'none' }, t('settings.recoveryNone')),
                             h('option', { value: 'os-managed' }, t('settings.recoveryOs')),
@@ -1957,7 +2438,7 @@ window.__ModuleLoader__.load({
                     role: 'switch',
                     'aria-checked': settingsDraft.autoUpgradePlugins,
                     checked: settingsDraft.autoUpgradePlugins,
-                    onChange: e => setSettingsDraft({ ...settingsDraft, autoUpgradePlugins: e.target.checked }),
+                    onChange: e => setSettingsDraft(prev => ({ ...prev, autoUpgradePlugins: e.target.checked })),
                   }),
                   h('span', null, t('settings.autoUpgradePlugins')),
                 )
@@ -1972,7 +2453,7 @@ window.__ModuleLoader__.load({
                       max: 100,
                       className: 'xxg-input',
                       value: settingsDraft.backupRetentionCount,
-                      onChange: e => setSettingsDraft({ ...settingsDraft, backupRetentionCount: Number(e.target.value) || 10 }),
+                      onChange: e => setSettingsDraft(prev => ({ ...prev, backupRetentionCount: Number(e.target.value) })),
                     }),
                   ),
                   h('div', { className: 'xxg-field' },
@@ -1983,7 +2464,7 @@ window.__ModuleLoader__.load({
                       max: 10000,
                       className: 'xxg-input',
                       value: settingsDraft.logRetentionLines,
-                      onChange: e => setSettingsDraft({ ...settingsDraft, logRetentionLines: Number(e.target.value) || 500 }),
+                      onChange: e => setSettingsDraft(prev => ({ ...prev, logRetentionLines: Number(e.target.value) })),
                     }),
                   ),
                 )
@@ -1995,7 +2476,7 @@ window.__ModuleLoader__.load({
                     role: 'switch',
                     'aria-checked': settingsDraft.redactPathsInReports,
                     checked: settingsDraft.redactPathsInReports,
-                    onChange: e => setSettingsDraft({ ...settingsDraft, redactPathsInReports: e.target.checked }),
+                    onChange: e => setSettingsDraft(prev => ({ ...prev, redactPathsInReports: e.target.checked })),
                   }),
                   h('span', null, t('settings.redactPaths')),
                 )
@@ -2010,7 +2491,7 @@ window.__ModuleLoader__.load({
                   role: 'switch',
                   'aria-checked': settingsDraft.allowPartialAliases,
                   checked: settingsDraft.allowPartialAliases,
-                  onChange: e => setSettingsDraft({ ...settingsDraft, allowPartialAliases: e.target.checked }),
+                  onChange: e => setSettingsDraft(prev => ({ ...prev, allowPartialAliases: e.target.checked })),
                 }),
                 h('span', null, t('settings.allowPartialAliases')),
               ),
@@ -2020,7 +2501,7 @@ window.__ModuleLoader__.load({
                   role: 'switch',
                   'aria-checked': settingsDraft.showImChannelDisclaimer,
                   checked: settingsDraft.showImChannelDisclaimer,
-                  onChange: e => setSettingsDraft({ ...settingsDraft, showImChannelDisclaimer: e.target.checked }),
+                  onChange: e => setSettingsDraft(prev => ({ ...prev, showImChannelDisclaimer: e.target.checked })),
                 }),
                 h('span', null, t('settings.showImDisclaimer')),
               ),
@@ -2032,33 +2513,79 @@ window.__ModuleLoader__.load({
                 className: 'xxg-btn xxg-btnPrimary',
                 disabled: busy,
                 onClick: async () => {
-                  setBusy(true)
-                  const payload = {
-                    commandPreferences: {
+                  if (!dirty.any) {
+                    setNotice({ tone: 'ok', text: t('settings.noChanges') })
+                    return
+                  }
+                  if (dirty.managerSettings) {
+                    const bRet = Number(settingsDraft.backupRetentionCount)
+                    const lRet = Number(settingsDraft.logRetentionLines)
+                    if (!Number.isInteger(bRet) || bRet < 1 || bRet > 100) {
+                      setNotice({ tone: 'err', text: t('settings.invalidBackupRetention') })
+                      return
+                    }
+                    if (!Number.isInteger(lRet) || lRet < 50 || lRet > 10000) {
+                      setNotice({ tone: 'err', text: t('settings.invalidLogRetention') })
+                      return
+                    }
+                  }
+                  // 03: Submit ONLY the settings group(s) the user actually modified!
+                  const payload = {}
+                  if (dirty.commandPreferences) {
+                    payload.commandPreferences = {
                       allowPartialAliases: settingsDraft.allowPartialAliases,
                       showImChannelDisclaimer: settingsDraft.showImChannelDisclaimer,
-                    },
-                    ...(settingsData.standaloneManagerAvailable ? {
-                      managerSettings: {
-                        autoUpgradePlugins: settingsDraft.autoUpgradePlugins,
-                        backupRetentionCount: settingsDraft.backupRetentionCount,
-                        logRetentionLines: settingsDraft.logRetentionLines,
-                        redactPathsInReports: settingsDraft.redactPathsInReports,
-                      },
-                      autostartPolicy: {
-                        enabled: settingsDraft.autostartEnabled,
-                        scope: settingsDraft.autostartScope,
-                        crashRecovery: osRecoverySupported ? settingsDraft.crashRecovery : 'none',
-                      },
-                      dryRun: false,
-                    } : {}),
+                    }
                   }
+                  if (settingsData.standaloneManagerAvailable && dirty.managerSettings) {
+                    payload.managerSettings = {
+                      autoUpgradePlugins: settingsDraft.autoUpgradePlugins,
+                      backupRetentionCount: Number(settingsDraft.backupRetentionCount),
+                      logRetentionLines: Number(settingsDraft.logRetentionLines),
+                      redactPathsInReports: settingsDraft.redactPathsInReports,
+                    }
+                  }
+                  if (settingsData.standaloneManagerAvailable && dirty.autostart) {
+                    payload.autostartPolicy = {
+                      enabled: settingsDraft.autostartEnabled,
+                      scope: settingsDraft.autostartScope,
+                      crashRecovery: osRecoverySupported ? settingsDraft.crashRecovery : 'none',
+                    }
+                    payload.dryRun = false
+                  }
+                  setBusy(true)
                   const res = await rpc('saveSettings', payload)
                   setBusy(false)
-                  if (!res.ok) setNotice({ tone: 'err', text: formatRpcError(res) })
-                  else { setNotice({ tone: 'ok', text: t('settings.saved') }); await loadSettings() }
+                  if (!res.ok) {
+                    if (res.partialSuccess) {
+                      const savedText = (res.succeededGroups ?? []).map(g => labelEnum('settings.group', g)).join(', ')
+                      const failedText = (res.failedGroups ?? []).map(f => labelEnum('settings.group', f.group)).join(', ')
+                      setNotice({
+                        tone: 'err',
+                        text: tf('settings.partialSave', {
+                          saved: savedText,
+                          failed: failedText,
+                          reason: formatRpcError(res),
+                        }),
+                      })
+                      await loadSettings({ preserveDirty: true })
+                    } else {
+                      setNotice({ tone: 'err', text: formatRpcError(res) })
+                    }
+                  } else {
+                    setNotice({ tone: 'ok', text: t('settings.saved') })
+                    await loadSettings({ preserveDirty: false })
+                  }
                 },
               }, t('save')),
+              dirty.any
+                ? h('button', {
+                  type: 'button',
+                  className: 'xxg-btn',
+                  disabled: busy,
+                  onClick: () => { if (settingsBaseline) setSettingsDraft({ ...settingsBaseline }) },
+                }, t('settings.discardChanges'))
+                : null,
             ),
           )
         }

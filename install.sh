@@ -313,6 +313,58 @@ fi
 
 [ -n "$SOURCE_DEPLOY" ] || fail "Archive did not contain deploy/core/cli.mjs"
 [ -f "$SOURCE_DEPLOY/xiaoxing.sh" ] || fail "Archive did not contain deploy/xiaoxing.sh"
+chmod +x "$SOURCE_DEPLOY/xiaoxing.sh" "$SOURCE_DEPLOY/core/cli.mjs" "$SOURCE_DEPLOY/core/runner.mjs"
+
+# S01: Preview mode (`--dry-run`) runs directly from temporary staging without writing
+# CLI_DIR, ~/.local/bin/xiaoxing, or modifying shell rc files.
+HAS_DRY_RUN=0
+for arg in "$@"; do
+  if [ "$arg" = "--dry-run" ]; then
+    HAS_DRY_RUN=1
+    break
+  fi
+done
+if [ "$HAS_DRY_RUN" = "1" ]; then
+  log "Running preview (--dry-run) from temporary staging without modifying $CLI_DIR or shell config..."
+  set +e
+  "$SOURCE_DEPLOY/xiaoxing.sh" "$@"
+  DRY_RC=$?
+  set -e
+  cleanup
+  exit "$DRY_RC"
+fi
+
+# S01: Interactive wizard runs from temporary staging first; only persist standalone CLI,
+# symlink, and shell PATH after the user confirms actual installation (exit 10 = preview/cancel).
+WIZARD_COMPLETED=0
+if [ "$#" -eq 0 ] && [ "${XIAOXING_CLI_ONLY:-0}" != "1" ] && [ "${XIAOXING_NONINTERACTIVE:-0}" != "1" ] && [ "${CI:-}" != "true" ] && [ "${CI:-}" != "1" ]; then
+  WIZ_TTY_MODE=""
+  if [ -t 0 ] && [ -t 1 ]; then
+    WIZ_TTY_MODE="stdio"
+  elif [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+    WIZ_TTY_MODE="devtty"
+  fi
+  if [ -n "$WIZ_TTY_MODE" ]; then
+    log "Starting interactive installation wizard (staged preview before installing standalone CLI)..."
+    set +e
+    if [ "$WIZ_TTY_MODE" = "devtty" ]; then
+      XIAOXING_INSTALLER_STAGED=1 "$SOURCE_DEPLOY/xiaoxing.sh" setup --interactive </dev/tty
+    else
+      XIAOXING_INSTALLER_STAGED=1 "$SOURCE_DEPLOY/xiaoxing.sh" setup --interactive
+    fi
+    WIZ_RC=$?
+    set -e
+    if [ "$WIZ_RC" -eq 10 ]; then
+      cleanup
+      exit 0
+    fi
+    if [ "$WIZ_RC" -ne 0 ]; then
+      cleanup
+      exit "$WIZ_RC"
+    fi
+    WIZARD_COMPLETED=1
+  fi
+fi
 
 mkdir -p "$CLI_DIR"
 TARGET_DEPLOY="$CLI_DIR/deploy"
@@ -408,14 +460,8 @@ if [ "$LINK_CREATED" = "1" ]; then
   fi
 fi
 
-if [ "${XIAOXING_CLI_ONLY:-0}" != "1" ] && [ "${XIAOXING_NONINTERACTIVE:-0}" != "1" ] && [ "${CI:-}" != "true" ] && [ "${CI:-}" != "1" ]; then
-  if [ -t 0 ] && [ -t 1 ]; then
-    log "Starting interactive installation wizard..."
-    exec "$RUNNER" setup --interactive
-  elif [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
-    log "Starting interactive installation wizard (via /dev/tty)..."
-    exec "$RUNNER" setup --interactive </dev/tty
-  fi
+if [ "$WIZARD_COMPLETED" = "1" ]; then
+  exit 0
 fi
 
 if [ "${XIAOXING_CLI_ONLY:-0}" != "1" ]; then

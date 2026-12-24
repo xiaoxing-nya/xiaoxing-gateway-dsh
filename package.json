@@ -2,7 +2,7 @@
   "name": "@xiaoxing/gateway",
   "version": "0.1.0",
   "private": true,
-  "description": "Local suite management, diagnostics, and native slash-command coordination for XiaoxingBot plugins in DeepSeek Harness.",
+  "description": "Manage the current local DeepSeek Harness instance, XiaoxingBot suite plugins, native slash commands, and on-demand diagnostics (open Settings -> Xiaoxing Gateway).",
   "type": "module",
   "license": "MIT",
   "engines": {

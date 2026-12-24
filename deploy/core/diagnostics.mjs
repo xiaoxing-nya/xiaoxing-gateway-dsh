@@ -518,13 +518,14 @@ export async function runDiagnostics(context) {
             startedAt: task.startedAt ?? null,
           },
           impact: 'The one-shot external runner exited before settling this task, leaving the operation incomplete.',
-          recommendation: `Resume task "${task.taskId}" via safe reentry (\`xiaoxing task resume ${task.taskId}\` or \`xiaoxing doctor repair recover_task:${task.taskId} --yes\`).`,
+          recommendation: `Check CLI capability first (\`xiaoxing version\`), then resume task "${task.taskId}" via safe reentry (\`xiaoxing task resume ${task.taskId}\` or bundled \`deploy/xiaoxing.sh task resume ${task.taskId}\`). If your standalone CLI predates task resume, update it first.`,
           autoFixable: true,
           cliOnly: false,
           requiresPrivilege: false,
           requiresRestart: task.kind === 'restart_instance' || task.kind === 'gateway_self_update',
           recoveryConditions: 'Previous runner holder PID is no longer alive; runner reentry will inspect live disk/process state safely.',
           repairActionId: `recover_task:${task.taskId}`,
+          cliCheckCommand: 'xiaoxing version',
           nextCommand: `xiaoxing task resume ${task.taskId}${instance?.id ? ` --instance ${instance.id}` : ''}`,
         })
       }

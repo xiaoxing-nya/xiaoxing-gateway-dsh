@@ -238,6 +238,46 @@ try {
     throw 'Downloaded archive did not contain deploy\core\cli.mjs and deploy\xiaoxing.ps1.'
   }
 
+  $StagedRunner = Join-Path $SourceDeploy 'xiaoxing.ps1'
+  $HasDryRun = $false
+  if ($ArgsToForward) {
+    foreach ($a in $ArgsToForward) {
+      if ($a -eq '--dry-run') { $HasDryRun = $true; break }
+    }
+  }
+  if ($HasDryRun) {
+    Write-Info "Running preview (--dry-run) from temporary staging without modifying $CliDir or User PATH..."
+    & $StagedRunner @ArgsToForward
+    return $LASTEXITCODE
+  }
+
+  $CliOnly = ($env:XIAOXING_CLI_ONLY -eq '1')
+  $NonInteractive = ($env:XIAOXING_NONINTERACTIVE -eq '1' -or $env:CI -eq 'true' -or $env:CI -eq '1')
+  $HasInteractiveConsole = $false
+  $WizardCompleted = $false
+  if ((-not $ArgsToForward -or $ArgsToForward.Count -eq 0) -and -not $CliOnly -and -not $NonInteractive) {
+    try {
+      $HasInteractiveConsole = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected)
+    } catch {
+      $HasInteractiveConsole = $false
+    }
+    if ($HasInteractiveConsole) {
+      Write-Info "Starting interactive installation wizard (staged preview before installing standalone CLI)..."
+      $prevStaged = $env:XIAOXING_INSTALLER_STAGED
+      $env:XIAOXING_INSTALLER_STAGED = '1'
+      try {
+        & $StagedRunner setup --interactive
+        $wizExit = $LASTEXITCODE
+      } finally {
+        if ($null -eq $prevStaged) { Remove-Item Env:XIAOXING_INSTALLER_STAGED -ErrorAction SilentlyContinue }
+        else { $env:XIAOXING_INSTALLER_STAGED = $prevStaged }
+      }
+      if ($wizExit -eq 10) { return 0 }
+      if ($wizExit -ne 0) { return $wizExit }
+      $WizardCompleted = $true
+    }
+  }
+
   New-Item -ItemType Directory -Force -Path $CliDir | Out-Null
   $TargetDeploy = Join-Path $CliDir 'deploy'
   $StagingDeploy = Join-Path $CliDir ("deploy.new." + $PID)
@@ -331,20 +371,8 @@ try {
     return $LASTEXITCODE
   }
 
-  $CliOnly = ($env:XIAOXING_CLI_ONLY -eq '1')
-  $NonInteractive = ($env:XIAOXING_NONINTERACTIVE -eq '1' -or $env:CI -eq 'true' -or $env:CI -eq '1')
-  $HasInteractiveConsole = $false
-  if (-not $CliOnly -and -not $NonInteractive) {
-    try {
-      $HasInteractiveConsole = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected)
-    } catch {
-      $HasInteractiveConsole = $false
-    }
-  }
-  if ($HasInteractiveConsole) {
-    Write-Info "Starting interactive installation wizard..."
-    & $Runner setup --interactive
-    return $LASTEXITCODE
+  if ($WizardCompleted) {
+    return 0
   }
 
   if (-not $CliOnly) {

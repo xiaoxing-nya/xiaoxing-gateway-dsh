@@ -17,6 +17,8 @@ const TEST_FILES = [
   'reliability-audit-r3.test.mjs',
   'linux-acceptance-fixes.test.mjs',
   'windows-acceptance-fixes.test.mjs',
+  'shell-review-fixes.test.mjs',
+  'ui-review-fixes.test.mjs',
 ]
 
 for (const name of TEST_FILES) {
