@@ -278,7 +278,7 @@ export async function runDiagnostics(context) {
     })
   }
   if (instance?.autostartPolicy?.enabled && installation && profile) {
-    const autoCheck = await platform.queryAutostart(instance, installation, profile)
+    const autoCheck = await platform.queryAutostart(instance, installation, profile, { stateDir: store.stateDir })
     let autoWarn = false
     if (autoCheck.executableExists === false || autoCheck.targetPathExists === false) {
       autoWarn = true

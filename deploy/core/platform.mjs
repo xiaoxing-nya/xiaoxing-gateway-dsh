@@ -68,14 +68,27 @@ function delay(ms) {
 }
 
 /**
- * Detect whether Linux systemd is actually active as PID 1 (false inside Docker/CNB containers).
+ * Parse `systemctl [ --user ] is-system-running` stdout cleanly so error messages on stderr
+ * (such as `Failed to connect to bus: No medium found`) never cause false positives.
  */
-function detectSystemdRunning(platform) {
+function parseSystemdRunningOutput(res) {
+  if (!res || res.error) return false
+  const firstToken = String(res.stdout ?? '').trim().toLowerCase().split(/\s+/u)[0] ?? ''
+  return firstToken === 'running' || firstToken === 'degraded' || firstToken === 'starting'
+}
+
+/**
+ * Detect whether Linux systemd is active for system scope (PID 1) or user scope (`systemctl --user` D-Bus).
+ * System PID 1 can be `running` while `systemd --user` is unavailable (non-login shell / no linger / no user D-Bus).
+ */
+function detectSystemdRunning(platform, { user = false, execFn = null } = {}) {
   if (platform !== 'linux') return false
   try {
-    const res = spawnSync('systemctl', ['is-system-running'], { encoding: 'utf8', timeout: 3000 })
-    const out = `${res.stdout ?? ''} ${res.stderr ?? ''}`.trim().toLowerCase()
-    return out.includes('running') || out.includes('degraded') || out.includes('starting')
+    const args = user ? ['--user', 'is-system-running'] : ['is-system-running']
+    const res = typeof execFn === 'function'
+      ? execFn('systemctl', args, { encoding: 'utf8', timeout: 3000 })
+      : spawnSync('systemctl', args, { encoding: 'utf8', timeout: 3000 })
+    return parseSystemdRunningOutput(res)
   } catch {
     return false
   }
@@ -83,7 +96,7 @@ function detectSystemdRunning(platform) {
 
 /**
  * Build platform capability matrix honestly for the current OS & mode.
- * @param {{ platform?: string, arch?: string, isElevated?: boolean, hasGraphicalSession?: boolean, systemdRunning?: boolean }} [env]
+ * @param {{ platform?: string, arch?: string, isElevated?: boolean, hasGraphicalSession?: boolean, systemdRunning?: boolean, systemdUserRunning?: boolean, execCmd?: Function }} [env]
  */
 export function describePlatformCapabilities(env = {}) {
   const platform = env.platform ?? process.platform
@@ -147,15 +160,22 @@ export function describePlatformCapabilities(env = {}) {
   }
 
   if (platform === 'linux') {
+    const canProbeLive = platform === process.platform || typeof env.execCmd === 'function'
     const systemdRunning = typeof env.systemdRunning === 'boolean'
       ? env.systemdRunning
-      : (platform === process.platform ? detectSystemdRunning(platform) : true)
+      : (canProbeLive ? detectSystemdRunning(platform, { user: false, execFn: env.execCmd }) : true)
+    const systemdUserRunning = typeof env.systemdUserRunning === 'boolean'
+      ? env.systemdUserRunning
+      : (typeof env.systemdRunning === 'boolean'
+        ? env.systemdRunning
+        : (canProbeLive ? detectSystemdRunning(platform, { user: true, execFn: env.execCmd }) : true))
     return {
       platform,
       arch,
       isElevated,
       hasGraphicalSession,
       systemdRunning,
+      systemdUserRunning,
       desktopFeed,
       autostart: {
         web: {
@@ -164,14 +184,17 @@ export function describePlatformCapabilities(env = {}) {
           bootManager: 'systemd-system',
           bootRequiresPrivilege: true,
           systemdRunning,
+          systemdUserRunning,
           crashRecoveryByScope: {
             login: {
-              supported: systemdRunning,
-              mechanism: systemdRunning ? 'systemd-restart-on-failure' : 'none',
-              noteKey: systemdRunning ? 'linux_web_login_systemd' : 'linux_web_login_offline',
-              note: systemdRunning
+              supported: systemdUserRunning,
+              mechanism: systemdUserRunning ? 'systemd-restart-on-failure' : 'none',
+              noteKey: systemdUserRunning ? 'linux_web_login_systemd' : 'linux_web_login_offline',
+              note: systemdUserRunning
                 ? 'systemd --user unit uses Restart=on-failure (user stop via systemctl stop is not treated as failure).'
-                : 'systemd is offline in this environment (for example, inside a container without PID 1 systemd); unit files can be rendered for preview, but live systemd supervision is unavailable.',
+                : (systemdRunning
+                  ? 'systemd --user session D-Bus is unavailable in this environment (for example, non-login shell or user linger disabled); unit files can be rendered for preview, but live systemd --user supervision is unavailable.'
+                  : 'systemd is offline in this environment (for example, inside a container without PID 1 systemd); unit files can be rendered for preview, but live systemd supervision is unavailable.'),
             },
             boot: {
               supported: systemdRunning,
@@ -260,23 +283,81 @@ function detectGraphicalSession(platform) {
   return Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
 }
 
+function formatSystemdEnv(key, value) {
+  const escaped = String(value).replace(/\\/gu, '\\\\').replace(/"/gu, '\\"')
+  return `Environment="${key}=${escaped}"`
+}
+
+function resolveAutostartEnv({ instance, profile, platform, stateDir = null, nodePath = null }) {
+  const samePlatform = platform === process.platform
+  const resolvedStateDir = typeof stateDir === 'string' && stateDir.trim()
+    ? stateDir.trim()
+    : (samePlatform && typeof process.env.XIAOXING_GATEWAY_STATE_DIR === 'string' && process.env.XIAOXING_GATEWAY_STATE_DIR.trim()
+      ? process.env.XIAOXING_GATEWAY_STATE_DIR.trim()
+      : null)
+  const resolvedNodePath = typeof nodePath === 'string' && nodePath.trim()
+    ? nodePath.trim()
+    : (samePlatform && typeof process.env.XIAOXING_NODE === 'string' && process.env.XIAOXING_NODE.trim()
+      ? process.env.XIAOXING_NODE.trim()
+      : null)
+  const xNodeDir = resolvedNodePath ? dirname(resolvedNodePath) : null
+  const currentNodeDir = samePlatform && process.execPath && /^node(?:\.exe)?$/iu.test(basename(process.execPath))
+    ? dirname(process.execPath)
+    : null
+  const customEnv = []
+  if (instance?.launchConfig?.env && typeof instance.launchConfig.env === 'object') {
+    for (const [k, v] of Object.entries(instance.launchConfig.env)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(k)) continue
+      if (typeof v !== 'string' || /[\r\n\0]/u.test(v)) continue
+      if (['DSH_HOME', 'DSH_PROFILE', 'DSH_PROFILE_DIR', 'XIAOXING_GATEWAY_INSTANCE_ID', 'XIAOXING_GATEWAY_STATE_DIR', 'XIAOXING_NODE', 'PATH'].includes(k)) continue
+      customEnv.push([k, v])
+    }
+  }
+  return { resolvedStateDir, resolvedNodePath, xNodeDir, currentNodeDir, customEnv }
+}
+
 /**
  * Generate the native OS autostart unit/task definition for an instance (pure, testable, previewable).
- * @param {{ instance: object, installation: object, profile: object, platform?: string }} params
+ * @param {{ instance: object, installation: object, profile: object, platform?: string, stateDir?: string | null, nodePath?: string | null, homeDir?: string | null }} params
  */
-export function renderAutostartDefinition({ instance, installation, profile, platform = process.platform }) {
+export function renderAutostartDefinition({ instance, installation, profile, platform = process.platform, stateDir = null, nodePath = null, homeDir = null }) {
+  const resolvedHomeDir = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : homedir()
   const scope = instance.autostartPolicy?.scope ?? 'login'
   const unitName = instance.autostartPolicy?.unitName || `xiaoxing-dsh-${instance.id.replace(/[^a-zA-Z0-9_-]/gu, '-')}`
   const crashRecovery = instance.autostartPolicy?.crashRecovery === 'os-managed'
   const launchArgs = buildInstanceLaunchArgs(instance, profile)
   const exe = installation.executablePath || installation.cliPath || 'dsh'
+  const { resolvedStateDir, resolvedNodePath, xNodeDir, currentNodeDir, customEnv } = resolveAutostartEnv({
+    instance,
+    profile,
+    platform,
+    stateDir,
+    nodePath,
+  })
 
   if (platform === 'linux') {
     const isBoot = scope === 'boot'
     const execStart = [exe, ...launchArgs].map(quotePosixArg).join(' ')
     const managedNodeBin = join(profile.dshHome, 'xiaoxing', 'runtime', 'node', 'bin')
-    const pathEntries = [dirname(exe), managedNodeBin, '/usr/local/bin', '/usr/bin', '/bin']
-      .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+    const exeDir = dirname(exe)
+    const stdDirs = ['/usr/local/bin', '/usr/bin', '/bin']
+    const pathEntries = [
+      xNodeDir,
+      managedNodeBin,
+      ...(exeDir && !stdDirs.includes(exeDir) ? [exeDir] : []),
+      ...(currentNodeDir && !stdDirs.includes(currentNodeDir) ? [currentNodeDir] : []),
+      ...stdDirs,
+    ].filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+    const envLines = [
+      formatSystemdEnv('DSH_HOME', profile.dshHome),
+      ...(profile?.name ? [formatSystemdEnv('DSH_PROFILE', profile.name)] : []),
+      ...(profile?.profileDir ? [formatSystemdEnv('DSH_PROFILE_DIR', profile.profileDir)] : []),
+      ...(instance?.id ? [formatSystemdEnv('XIAOXING_GATEWAY_INSTANCE_ID', instance.id)] : []),
+      ...(resolvedStateDir ? [formatSystemdEnv('XIAOXING_GATEWAY_STATE_DIR', resolvedStateDir)] : []),
+      ...(resolvedNodePath ? [formatSystemdEnv('XIAOXING_NODE', resolvedNodePath)] : []),
+      ...customEnv.map(([k, v]) => formatSystemdEnv(k, v)),
+      formatSystemdEnv('PATH', pathEntries.join(':')),
+    ]
     const unitText = [
       '[Unit]',
       `Description=Xiaoxing Managed DSH Instance (${instance.displayName})`,
@@ -284,8 +365,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
       '',
       '[Service]',
       'Type=simple',
-      `Environment="DSH_HOME=${profile.dshHome}"`,
-      `Environment="PATH=${pathEntries.join(':')}"`,
+      ...envLines,
       `ExecStart=${execStart}`,
       `Restart=${crashRecovery ? 'on-failure' : 'no'}`,
       ...(crashRecovery ? ['RestartSec=5'] : []),
@@ -296,7 +376,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     ].join('\n')
     const targetPath = isBoot
       ? `/etc/systemd/system/${unitName}.service`
-      : join(homedir(), '.config', 'systemd', 'user', `${unitName}.service`)
+      : join(resolvedHomeDir, '.config', 'systemd', 'user', `${unitName}.service`)
     return {
       managerKind: isBoot ? 'systemd-system' : 'systemd-user',
       unitName: `${unitName}.service`,
@@ -314,8 +394,29 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     const label = `my.luoli.xiaoxing.dsh.${instance.id.replace(/[^a-zA-Z0-9_-]/gu, '-')}`
     const plistArgs = [exe, ...launchArgs].map(a => `    <string>${escapeXml(a)}</string>`).join('\n')
     const managedNodeBin = join(profile.dshHome, 'xiaoxing', 'runtime', 'node', 'bin')
-    const pathEntries = [dirname(exe), managedNodeBin, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']
-      .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+    const exeDir = dirname(exe)
+    const stdDirs = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']
+    const pathEntries = [
+      xNodeDir,
+      managedNodeBin,
+      ...(exeDir && !stdDirs.includes(exeDir) ? [exeDir] : []),
+      ...(currentNodeDir && !stdDirs.includes(currentNodeDir) ? [currentNodeDir] : []),
+      ...stdDirs,
+    ].filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+    const plistEnvEntries = [
+      ['DSH_HOME', profile.dshHome],
+      ...(profile?.name ? [['DSH_PROFILE', profile.name]] : []),
+      ...(profile?.profileDir ? [['DSH_PROFILE_DIR', profile.profileDir]] : []),
+      ...(instance?.id ? [['XIAOXING_GATEWAY_INSTANCE_ID', instance.id]] : []),
+      ...(resolvedStateDir ? [['XIAOXING_GATEWAY_STATE_DIR', resolvedStateDir]] : []),
+      ...(resolvedNodePath ? [['XIAOXING_NODE', resolvedNodePath]] : []),
+      ...customEnv,
+      ['PATH', pathEntries.join(':')],
+    ]
+    const plistEnvLines = plistEnvEntries.flatMap(([k, v]) => [
+      `    <key>${escapeXml(k)}</key>`,
+      `    <string>${escapeXml(v)}</string>`,
+    ])
     const keepAliveBlock = crashRecovery
       ? '  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n'
       : ''
@@ -332,10 +433,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
       '  </array>',
       '  <key>EnvironmentVariables</key>',
       '  <dict>',
-      '    <key>DSH_HOME</key>',
-      `    <string>${escapeXml(profile.dshHome)}</string>`,
-      '    <key>PATH</key>',
-      `    <string>${escapeXml(pathEntries.join(':'))}</string>`,
+      ...plistEnvLines,
       '  </dict>',
       '  <key>RunAtLoad</key>',
       '  <true/>',
@@ -346,7 +444,7 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     ].join('\n')
     const targetPath = isBoot
       ? `/Library/LaunchDaemons/${label}.plist`
-      : join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`)
+      : join(resolvedHomeDir, 'Library', 'LaunchAgents', `${label}.plist`)
     return {
       managerKind: isBoot ? 'launchd-daemon' : 'launchd-agent',
       unitName: label,
@@ -387,6 +485,8 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
   const launchLine = instance.mode === 'web'
     ? `"${directWin.command}" ${directWin.args.map(a => `"${a}"`).join(' ')}`.trim()
     : `start "" "${exe}" ${launchArgs.map(a => `"${a}"`).join(' ')}`.trim()
+  const winPathEntries = [xNodeDir, managedNodeDir, dirname(exe), currentNodeDir]
+    .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
   const launcherScript = [
     '@echo off',
     'setlocal',
@@ -394,7 +494,10 @@ export function renderAutostartDefinition({ instance, installation, profile, pla
     `set "DSH_PROFILE=${profile.name}"`,
     `set "DSH_PROFILE_DIR=${profile.profileDir}"`,
     `set "XIAOXING_GATEWAY_INSTANCE_ID=${instance.id}"`,
-    `set "PATH=${dirname(exe)};${managedNodeDir};%PATH%"`,
+    ...(resolvedStateDir ? [`set "XIAOXING_GATEWAY_STATE_DIR=${resolvedStateDir}"`] : []),
+    ...(resolvedNodePath ? [`set "XIAOXING_NODE=${resolvedNodePath}"`] : []),
+    ...customEnv.map(([k, v]) => `set "${k}=${v}"`),
+    `set "PATH=${winPathEntries.join(';')};%PATH%"`,
     launchLine,
     '',
   ].join('\r\n')
@@ -609,6 +712,23 @@ export function createPlatformAdapter(overrides = {}) {
     ? overrides.getUid
     : () => (typeof process.getuid === 'function' ? process.getuid() : 0)
   const windowsServiceWrapper = overrides.windowsServiceWrapper
+  const resolvedHomeDir = typeof overrides.homeDir === 'string' && overrides.homeDir.trim() ? overrides.homeDir.trim() : homedir()
+  const isSystemdRunningForManager = managerKind => {
+    if (platform !== 'linux') return false
+    if (managerKind === 'systemd-user') {
+      if (typeof overrides.systemdUserRunning === 'boolean') return overrides.systemdUserRunning
+      if (typeof overrides.systemdRunning === 'boolean') return overrides.systemdRunning
+      if (platform === process.platform || typeof overrides.execCmd === 'function') {
+        return detectSystemdRunning('linux', { user: true, execFn: execCmd })
+      }
+      return false
+    }
+    if (typeof overrides.systemdRunning === 'boolean') return overrides.systemdRunning
+    if (platform === process.platform || typeof overrides.execCmd === 'function') {
+      return detectSystemdRunning('linux', { user: false, execFn: execCmd })
+    }
+    return false
+  }
 
   return {
     platform,
@@ -621,6 +741,8 @@ export function createPlatformAdapter(overrides = {}) {
         isElevated: overrides.isElevated,
         hasGraphicalSession: overrides.hasGraphicalSession,
         systemdRunning: overrides.systemdRunning,
+        systemdUserRunning: overrides.systemdUserRunning,
+        execCmd: overrides.execCmd,
         windowsServiceWrapper,
       })
     },
@@ -784,8 +906,8 @@ export function createPlatformAdapter(overrides = {}) {
     /**
      * Query OS autostart registration status honestly (including container systemd-offline detection).
      */
-    async queryAutostart(instance, installation, profile) {
-      const def = renderAutostartDefinition({ instance, installation, profile, platform })
+    async queryAutostart(instance, installation, profile, { stateDir = null } = {}) {
+      const def = renderAutostartDefinition({ instance, installation, profile, platform, stateDir, homeDir: resolvedHomeDir })
       const exeExists = await pathExists(installation?.executablePath || installation?.cliPath || '')
       const isLiveWin = platform === 'win32'
       const isLiveDarwin = platform === 'darwin'
@@ -806,11 +928,14 @@ export function createPlatformAdapter(overrides = {}) {
             note: 'Verified against XDG autostart desktop file.',
           }
         }
-        const systemdRunning = typeof overrides.systemdRunning === 'boolean' ? overrides.systemdRunning : detectSystemdRunning(platform)
+        const isUserScope = def.managerKind === 'systemd-user'
+        const systemdSystemRunning = isSystemdRunningForManager('systemd-system')
+        const systemdUserRunning = isUserScope ? isSystemdRunningForManager('systemd-user') : null
+        const systemdRunning = isUserScope ? Boolean(systemdUserRunning) : systemdSystemRunning
         const targetExists = existsSync(def.targetPath)
         let enabledLive = null
         if (systemdRunning && targetExists) {
-          const scopeArgs = def.managerKind === 'systemd-system' ? [] : ['--user']
+          const scopeArgs = isUserScope ? ['--user'] : []
           const res = execCmd('systemctl', [...scopeArgs, 'is-enabled', def.unitName], { timeout: 3000 })
           enabledLive = res.status === 0
         } else if (systemdRunning) {
@@ -824,11 +949,15 @@ export function createPlatformAdapter(overrides = {}) {
           targetPathExists: targetExists,
           executableExists: exeExists,
           systemdRunning,
+          systemdSystemRunning,
+          ...(isUserScope ? { systemdUserRunning } : {}),
           verifiedLive: systemdRunning,
           enabledLive,
           note: systemdRunning
-            ? 'Verified against live Linux systemd.'
-            : 'systemd is offline in this environment (container without PID 1 systemd); unit files cannot be activated live.',
+            ? `Verified against live Linux ${def.managerKind}.`
+            : (isUserScope && systemdSystemRunning
+              ? 'systemd --user session D-Bus is unavailable in this environment (no active user login session or linger disabled); user unit files cannot be activated live.'
+              : 'systemd is offline in this environment (container without PID 1 systemd); unit files cannot be activated live.'),
         }
       }
 
@@ -908,8 +1037,8 @@ export function createPlatformAdapter(overrides = {}) {
      * Apply, verify via read-back, or remove OS autostart registration across Linux, Windows, and macOS.
      * Never writes success if privilege is missing, service manager is offline, or read-back fails.
      */
-    async applyAutostart(instance, installation, profile, { enabled, dryRun = true }) {
-      const def = renderAutostartDefinition({ instance, installation, profile, platform })
+    async applyAutostart(instance, installation, profile, { enabled, dryRun = true, stateDir = null } = {}) {
+      const def = renderAutostartDefinition({ instance, installation, profile, platform, stateDir, homeDir: resolvedHomeDir })
       const caps = this.getCapabilities()
       if (dryRun) {
         return {
@@ -949,29 +1078,51 @@ export function createPlatformAdapter(overrides = {}) {
             message: `System-wide systemd unit (${def.unitName}) requires root privilege (sudo). Use scope=login for systemd --user instead.`,
           }
         }
-        const systemdRunning = typeof overrides.systemdRunning === 'boolean' ? overrides.systemdRunning : detectSystemdRunning(platform)
+        const isUserScope = def.managerKind === 'systemd-user'
+        const systemdSystemRunning = isSystemdRunningForManager('systemd-system')
+        const systemdRunning = isSystemdRunningForManager(def.managerKind)
         if (!systemdRunning) {
           return {
             ok: false,
             code: 'SYSTEMD_OFFLINE',
             definition: def,
-            message: `Cannot activate ${def.managerKind} (${def.unitName}): systemd is offline in this container/host (PID 1 is not systemd). Unit preview: ${def.targetPath}`,
+            message: isUserScope && systemdSystemRunning
+              ? `Cannot activate ${def.managerKind} (${def.unitName}): systemd --user session D-Bus is unavailable in this environment (no active user login session or linger disabled). Unit preview: ${def.targetPath}`
+              : `Cannot activate ${def.managerKind} (${def.unitName}): systemd is offline in this container/host (PID 1 is not systemd). Unit preview: ${def.targetPath}`,
           }
         }
-        const scopeArgs = def.managerKind === 'systemd-system' ? [] : ['--user']
+        const scopeArgs = isUserScope ? ['--user'] : []
         if (enabled) {
+          const existedBefore = existsSync(def.targetPath)
+          const previousContent = existedBefore ? await readFile(def.targetPath, 'utf8').catch(() => null) : null
+          const rollbackUnitFile = async ({ alsoDisable = false } = {}) => {
+            if (alsoDisable) {
+              try { execCmd('systemctl', [...scopeArgs, 'disable', def.unitName]) } catch {}
+            }
+            try {
+              if (existedBefore && previousContent !== null) {
+                await writeFile(def.targetPath, previousContent, 'utf8')
+              } else if (!existedBefore) {
+                await rm(def.targetPath, { force: true })
+              }
+            } catch {}
+            try { execCmd('systemctl', [...scopeArgs, 'daemon-reload']) } catch {}
+          }
           await mkdir(dirname(def.targetPath), { recursive: true })
           await writeFile(def.targetPath, def.content, 'utf8')
           const reload = execCmd('systemctl', [...scopeArgs, 'daemon-reload'])
           if (reload.error || reload.status !== 0) {
+            await rollbackUnitFile()
             return { ok: false, code: 'SYSTEMCTL_FAILED', definition: def, message: reload.stderr?.trim() || reload.error?.message || 'systemctl daemon-reload failed' }
           }
           const enable = execCmd('systemctl', [...scopeArgs, 'enable', def.unitName])
           if (enable.error || enable.status !== 0) {
+            await rollbackUnitFile()
             return { ok: false, code: 'SYSTEMCTL_FAILED', definition: def, message: enable.stderr?.trim() || enable.error?.message || 'systemctl enable failed' }
           }
           const verify = execCmd('systemctl', [...scopeArgs, 'is-enabled', def.unitName])
           if (verify.error || verify.status !== 0) {
+            await rollbackUnitFile({ alsoDisable: true })
             return { ok: false, code: 'AUTOSTART_VERIFY_FAILED', definition: def, message: `systemctl is-enabled verification failed for ${def.unitName}: ${verify.stderr?.trim() || verify.stdout?.trim() || 'not enabled'}` }
           }
           return { ok: true, enabled: true, verifiedLive: true, definition: def }
@@ -1005,6 +1156,18 @@ export function createPlatformAdapter(overrides = {}) {
       if (platform === 'win32') {
         if (def.managerKind === 'windows-task-scheduler') {
           if (enabled) {
+            const launcherExistedBefore = Boolean(def.launcherPath && existsSync(def.launcherPath))
+            const prevLauncher = launcherExistedBefore ? await readFile(def.launcherPath, 'utf8').catch(() => null) : null
+            const rollbackLauncher = async () => {
+              if (!def.launcherPath) return
+              try {
+                if (launcherExistedBefore && prevLauncher !== null) {
+                  await writeFile(def.launcherPath, prevLauncher, 'utf8')
+                } else if (!launcherExistedBefore) {
+                  await rm(def.launcherPath, { force: true })
+                }
+              } catch {}
+            }
             if (def.launcherPath && def.launcherScript) {
               await mkdir(dirname(def.launcherPath), { recursive: true })
               await writeFile(def.launcherPath, def.launcherScript, 'utf8')
@@ -1012,6 +1175,7 @@ export function createPlatformAdapter(overrides = {}) {
             const tr = def.launcherPath ? `"${def.launcherPath}"` : `"${installation?.executablePath || 'dsh'}"`
             const create = execCmd('schtasks', ['/Create', '/TN', def.unitName, '/SC', 'ONLOGON', '/TR', tr, '/F'])
             if (create.error || create.status !== 0) {
+              await rollbackLauncher()
               return {
                 ok: false,
                 code: 'SCHTASKS_FAILED',
@@ -1021,6 +1185,7 @@ export function createPlatformAdapter(overrides = {}) {
             }
             const verify = execCmd('schtasks', ['/Query', '/TN', def.unitName, '/FO', 'LIST'])
             if (verify.error || verify.status !== 0) {
+              await rollbackLauncher()
               return {
                 ok: false,
                 code: 'AUTOSTART_VERIFY_FAILED',
@@ -1119,12 +1284,24 @@ export function createPlatformAdapter(overrides = {}) {
         }
         const domain = isDaemon ? 'system' : `gui/${getUid()}`
         if (enabled) {
+          const plistExistedBefore = existsSync(def.targetPath)
+          const prevPlist = plistExistedBefore ? await readFile(def.targetPath, 'utf8').catch(() => null) : null
+          const rollbackPlist = async () => {
+            try {
+              if (plistExistedBefore && prevPlist !== null) {
+                await writeFile(def.targetPath, prevPlist, 'utf8')
+              } else if (!plistExistedBefore) {
+                await rm(def.targetPath, { force: true })
+              }
+            } catch {}
+          }
           await mkdir(dirname(def.targetPath), { recursive: true })
           await writeFile(def.targetPath, def.content, 'utf8')
           // Unload any stale registration cleanly before bootstrapping fresh plist.
           execCmd('launchctl', ['bootout', `${domain}/${def.unitName}`])
           const boot = execCmd('launchctl', ['bootstrap', domain, def.targetPath])
           if (boot.error || boot.status !== 0) {
+            await rollbackPlist()
             return {
               ok: false,
               code: 'LAUNCHCTL_FAILED',
@@ -1134,6 +1311,8 @@ export function createPlatformAdapter(overrides = {}) {
           }
           const verify = execCmd('launchctl', ['print', `${domain}/${def.unitName}`])
           if (verify.error || verify.status !== 0) {
+            execCmd('launchctl', ['bootout', `${domain}/${def.unitName}`])
+            await rollbackPlist()
             return {
               ok: false,
               code: 'AUTOSTART_VERIFY_FAILED',
@@ -1313,8 +1492,9 @@ export function createPlatformAdapter(overrides = {}) {
       const baseUnit = policy?.unitName || `xiaoxing-dsh-${String(instance?.id || '').replace(/[^a-zA-Z0-9_-]/gu, '-')}`
 
       if (platform === 'linux' && instance?.mode === 'web') {
-        const systemdRunning = typeof overrides.systemdRunning === 'boolean' ? overrides.systemdRunning : detectSystemdRunning(platform)
-        if (systemdRunning && (policy?.enabled || existsSync(scope === 'boot' ? `/etc/systemd/system/${baseUnit}.service` : join(homedir(), '.config', 'systemd', 'user', `${baseUnit}.service`)))) {
+        const managerKind = scope === 'boot' ? 'systemd-system' : 'systemd-user'
+        const systemdRunning = isSystemdRunningForManager(managerKind)
+        if (systemdRunning && (policy?.enabled || existsSync(scope === 'boot' ? `/etc/systemd/system/${baseUnit}.service` : join(resolvedHomeDir, '.config', 'systemd', 'user', `${baseUnit}.service`)))) {
           const unitName = `${baseUnit}.service`
           const scopeArgs = scope === 'boot' ? [] : ['--user']
           try {
@@ -1348,7 +1528,7 @@ export function createPlatformAdapter(overrides = {}) {
         const label = `my.luoli.xiaoxing.dsh.${String(instance?.id || '').replace(/[^a-zA-Z0-9_-]/gu, '-')}`
         const plistPath = scope === 'boot'
           ? `/Library/LaunchDaemons/${label}.plist`
-          : join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`)
+          : join(resolvedHomeDir, 'Library', 'LaunchAgents', `${label}.plist`)
         if (policy?.enabled || existsSync(plistPath)) {
           const domain = scope === 'boot' ? 'system' : `gui/${getUid()}`
           try {
@@ -1466,7 +1646,7 @@ export function createPlatformAdapter(overrides = {}) {
 
       // macOS launchd plist exists on disk (e.g. after user stop booted it out) -> bootstrap back into launchd so it stays supervised!
       if (platform === 'darwin' && instance?.autostartPolicy?.enabled) {
-        const def = renderAutostartDefinition({ instance, installation, profile, platform })
+        const def = renderAutostartDefinition({ instance, installation, profile, platform, stateDir, homeDir: resolvedHomeDir })
         if (existsSync(def.targetPath)) {
           const domain = def.managerKind === 'launchd-daemon' ? 'system' : `gui/${getUid()}`
           if (dryRun) {
@@ -1691,6 +1871,76 @@ export function createPlatformAdapter(overrides = {}) {
         return { ok: true, managedBy: svc.managerKind, pid: after?.pid ?? null, command: ['launchctl', 'kickstart', '-k', `${svc.domain}/${svc.unitName}`], commandHint: `--profile ${profile.name}` }
       }
       return null
+    },
+
+    /**
+     * Initialize a custom-named Web profile from the official `web` default template
+     * (`dsh --profile <name> --from-default-profile web --dump-config`) when the profile
+     * does not yet exist on disk. Without this, DSH initializes non-`web` profile names
+     * with only `@deepseek-ai/dsh-base` (missing `@deepseek-ai/dsh-web-app`), causing web
+     * startup to time out without an HTTP listener (BUG-02).
+     */
+    async initWebProfile(installation, profile, { dryRun = false } = {}) {
+      if (typeof overrides.initWebProfile === 'function') {
+        return overrides.initWebProfile(installation, profile, { dryRun })
+      }
+      if (!profile?.name || profile.name === 'web') {
+        return { ok: true, skipped: true, reason: 'default_web_profile' }
+      }
+      if (profile.profileDir && await pathExists(join(profile.profileDir, 'package.json'))) {
+        return { ok: true, skipped: true, reason: 'already_initialized' }
+      }
+      const cli = installation?.cliPath || installation?.executablePath
+      if (!cli) {
+        return { ok: false, exitCode: 127, code: 'EXECUTABLE_MISSING', message: 'No official DSH CLI path recorded for this installation.' }
+      }
+      const fullArgs = ['--profile', profile.name, '--from-default-profile', 'web', '--dump-config']
+      if (dryRun) {
+        return { ok: true, dryRun: true, exitCode: 0, command: [cli, ...fullArgs], message: `[dry-run] ${cli} ${fullArgs.join(' ')}` }
+      }
+      if (typeof overrides.execCmd !== 'function' && !(await pathExists(cli))) {
+        return { ok: false, exitCode: 127, code: 'EXECUTABLE_MISSING', command: [cli, ...fullArgs], message: `DSH CLI executable not found: ${cli}` }
+      }
+      const envPath = buildRuntimePath(platform, [dirname(cli)], profile.dshHome)
+      const runEnv = { ...process.env, PATH: envPath, DSH_HOME: profile.dshHome }
+      let res
+      if (typeof overrides.execCmd === 'function') {
+        res = overrides.execCmd(cli, fullArgs, { env: runEnv, timeout: 180_000 })
+      } else {
+        const launchSpec = platform === 'win32'
+          ? resolveWindowsDirectLaunch(cli, fullArgs, profile.dshHome)
+          : { command: cli, args: fullArgs, shell: false }
+        res = spawnSync(launchSpec.command, launchSpec.args, {
+          stdio: ['ignore', 'ignore', 2],
+          env: runEnv,
+          shell: launchSpec.shell,
+          timeout: 180_000,
+          windowsHide: true,
+        })
+      }
+      if (res.error) {
+        return { ok: false, exitCode: 1, code: 'PROFILE_INIT_FAILED', command: [cli, ...fullArgs], message: res.error.message }
+      }
+      if (res.status !== 0) {
+        const detail = String(res.stderr ?? res.stdout ?? '').trim().slice(0, 400)
+        return {
+          ok: false,
+          exitCode: res.status ?? 1,
+          code: 'PROFILE_INIT_FAILED',
+          command: [cli, ...fullArgs],
+          message: detail || `dsh --profile ${profile.name} --from-default-profile web --dump-config failed (exit ${res.status ?? 1})`,
+        }
+      }
+      if (typeof overrides.execCmd !== 'function' && profile.profileDir && !(await pathExists(join(profile.profileDir, 'package.json')))) {
+        return {
+          ok: false,
+          exitCode: 1,
+          code: 'PROFILE_INIT_FAILED',
+          command: [cli, ...fullArgs],
+          message: `DSH profile initialization exited 0, but ${join(profile.profileDir, 'package.json')} was not created.`,
+        }
+      }
+      return { ok: true, initialized: true, exitCode: 0, command: [cli, ...fullArgs] }
     },
 
     /**

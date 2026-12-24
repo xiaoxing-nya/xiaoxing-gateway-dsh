@@ -11,11 +11,11 @@ const TEXT_SECRET_PATTERNS = [
   [/(\b(?:Authorization|Proxy-Authorization)\s*[:=]\s*)(?:Bearer|Basic)\s+[^\s,'";]+/giu, '$1[REDACTED]'],
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gu, '$1[REDACTED]'],
   // URL query tokens / launch tokens (e.g. ?token=..., &api_key=...)
-  [/([?&](?:token|access_token|launch_token|api_key|apikey|key|secret|password|auth)=)[^&#\s]+/giu, '$1[REDACTED]'],
+  [/([?&](?:token|access_token|launch_token|api_key|apikey|key|secret|password|auth)=)(?!\[REDACTED(?:_[A-Z_]+)?\])[^&#\s]+/giu, '$1[REDACTED]'],
   // Common provider key prefixes (OpenAI, Anthropic, GitHub, DeepSeek, generic sk-/ghp_/pat_)
   [/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu, '[REDACTED_KEY]'],
   // Key=value or "key":"value" patterns for secrets
-  [/(\b(?:api[-_]?key|secret|token|password|passwd|cookie|set-cookie|client_secret)\b\s*[:=]\s*["']?)([^\s"',;}\]]{4,})/giu, '$1[REDACTED]'],
+  [/(\b(?:api[-_]?key|secret|token|password|passwd|cookie|set-cookie|client_secret)\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s"',;}\]]{4,})/giu, '$1[REDACTED]'],
   // PEM private key blocks
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu, '[REDACTED_PRIVATE_KEY]'],
   // Credentials inside URLs: https://user:pass@host

@@ -1228,7 +1228,7 @@ export class GatewayManager {
     }
 
     const autostart = installation && profile
-      ? await this.platform.queryAutostart(instance, installation, profile)
+      ? await this.platform.queryAutostart(instance, installation, profile, { stateDir: this.store.stateDir })
       : null
 
     return {
@@ -1329,6 +1329,19 @@ export class GatewayManager {
       }
 
       const effectiveBootNonce = typeof bootNonce === 'string' && bootNonce.trim() ? bootNonce.trim() : randomUUID()
+      if (!dryRun && curInst.mode === 'web') {
+        const initProfRes = await this._ensureWebProfileTemplate(curInst, curInstl, curProf, { dryRun: false })
+        if (!initProfRes.ok) {
+          return {
+            ok: false,
+            code: initProfRes.code || 'PROFILE_INIT_FAILED',
+            instanceId: curInst.id,
+            message: initProfRes.message || `Failed to initialize custom web profile "${curProf?.name ?? ''}".`,
+            profileInitResult: initProfRes,
+          }
+        }
+      }
+      const launchStartedAt = new Date().toISOString()
       const startRes = await this.platform.startInstance(curInst, curInstl, curProf, {
         dryRun,
         logDir: this.store.logsDir,
@@ -1336,6 +1349,9 @@ export class GatewayManager {
         serviceStatus: liveSelf.serviceStatus,
         bootNonce: effectiveBootNonce,
       })
+      const launchBootNonce = startRes?.ok
+        ? (startRes.bootNonce ?? (startRes.managedBy === 'direct-process' ? effectiveBootNonce : null))
+        : null
       let liveStatus = null
       let startFailureResponse = null
       if (!dryRun && startRes.ok) {
@@ -1395,7 +1411,7 @@ export class GatewayManager {
         })
         return {
           ...startRes,
-          bootNonce: startRes.bootNonce ?? effectiveBootNonce,
+          bootNonce: launchBootNonce,
           instanceId: curInst.id,
           firstStartVerified: true,
           verificationState: 'verified_running',
@@ -1410,8 +1426,8 @@ export class GatewayManager {
       }
 
       if (!dryRun && startRes.ok) {
+        const effHealth = liveStatus?.status?.underlyingHealthState ?? liveStatus?.status?.healthState
         if (curInstl?.version && curInstl.version !== 'unknown') {
-          const effHealth = liveStatus?.status?.underlyingHealthState ?? liveStatus?.status?.healthState
           if (effHealth === 'healthy') {
             await this._commitHealthyVersion(curInstl.id, curInstl.version, {
               instanceId: curInst.id,
@@ -1419,6 +1435,34 @@ export class GatewayManager {
               clearPending: true,
             })
           }
+        }
+        // OBS-04: On ordinary healthy startup (outside an active external task), opportunistically wait briefly
+        // for the fresh gateway boot-receipt and promote pending `@xiaoxing/gateway` ONLY when all 4 pillars pass.
+        const gwEntry = curProf?.managedPlugins?.['@xiaoxing/gateway']
+        if (!ignoreTaskId && effHealth === 'healthy' && gwEntry && gwEntry.status !== 'verified' && gwEntry.status !== 'failed') {
+          try {
+            const gwEvidence = await this.verifyGatewayRuntimeEvidence(curInst.id, {
+              postStatus: liveStatus,
+              expectedSpec: gwEntry.spec ?? null,
+              expectedVersion: gwEntry.version ?? null,
+              expectedSha: gwEntry.sha ?? null,
+              expectedFingerprint: gwEntry.fingerprint ?? null,
+              expectedBootNonce: launchBootNonce,
+              launchStartedAt,
+              waitTimeoutMs: Math.min(2500, Math.max(0, healthTimeoutMs)),
+              ignoreTaskId,
+            })
+            if (gwEvidence?.ok) {
+              const idCheck = gwEvidence.checks.artifactIdentity
+              await this.markPluginArtifactVerification(curInst.id, '@xiaoxing/gateway', {
+                spec: gwEntry.spec ?? idCheck.recordedSpec ?? null,
+                sha: idCheck.installedSha ?? gwEntry.sha ?? null,
+                version: idCheck.installedVersion ?? gwEntry.version ?? null,
+                fingerprint: idCheck.fingerprint ?? gwEntry.fingerprint ?? null,
+                status: 'verified',
+              })
+            }
+          } catch {}
         }
         await this.store.appendEvent({
           level: 'info',
@@ -1430,7 +1474,7 @@ export class GatewayManager {
       }
       return {
         ...startRes,
-        ...(!dryRun && startRes.ok ? { bootNonce: startRes.bootNonce ?? effectiveBootNonce } : {}),
+        ...(!dryRun && startRes.ok ? { bootNonce: launchBootNonce } : {}),
         instanceId: curInst.id,
         ...(preStartPluginUpdate ? { preStartPluginUpdate } : {}),
         ...(liveStatus?.status ? { status: liveStatus.status } : {}),
@@ -1739,12 +1783,15 @@ export class GatewayManager {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: false })
     const caps = this.platform.getCapabilities()
     const modeCaps = caps.autostart[target.instance.mode] ?? caps.autostart.web
-    const live = await this.platform.queryAutostart(target.instance, target.installation, target.profile)
+    const live = await this.platform.queryAutostart(target.instance, target.installation, target.profile, {
+      stateDir: this.store.stateDir,
+    })
     const preview = renderAutostartDefinition({
       instance: target.instance,
       installation: target.installation,
       profile: target.profile,
       platform: this.platform.platform,
+      stateDir: this.store.stateDir,
     })
     return {
       ok: true,
@@ -1795,6 +1842,7 @@ export class GatewayManager {
     const applyRes = await this.platform.applyAutostart(previewInstance, installation, profile, {
       enabled: nextEnabled,
       dryRun,
+      stateDir: this.store.stateDir,
     })
 
     if (!dryRun && applyRes.ok) {
@@ -1811,10 +1859,14 @@ export class GatewayManager {
       })
     }
 
+    const effectivePolicy = (dryRun || applyRes.ok)
+      ? previewInstance.autostartPolicy
+      : instance.autostartPolicy
     return {
       ...applyRes,
       instanceId: instance.id,
-      policy: previewInstance.autostartPolicy,
+      policy: effectivePolicy,
+      ...(!dryRun && !applyRes.ok ? { requestedPolicy: previewInstance.autostartPolicy } : {}),
     }
   }
 
@@ -1879,7 +1931,11 @@ export class GatewayManager {
 
     let autostartCleanup = null
     if (autostartConfigured) {
-      autostartCleanup = await this.platform.applyAutostart(instance, installation, profile, { enabled: false, dryRun: false })
+      autostartCleanup = await this.platform.applyAutostart(instance, installation, profile, {
+        enabled: false,
+        dryRun: false,
+        stateDir: this.store.stateDir,
+      })
     }
 
     await this.store.mutateRegistry(reg => {
@@ -1985,7 +2041,11 @@ export class GatewayManager {
 
     let autostartCleanup = null
     if (instance.autostartPolicy?.enabled) {
-      autostartCleanup = await this.platform.applyAutostart(instance, installation, profile, { enabled: false, dryRun: false })
+      autostartCleanup = await this.platform.applyAutostart(instance, installation, profile, {
+        enabled: false,
+        dryRun: false,
+        stateDir: this.store.stateDir,
+      })
       if (!autostartCleanup?.ok && autostartCleanup?.code !== 'SYSTEMD_OFFLINE') {
         throw makeError('UNINSTALL_AUTOSTART_FAILED', `Failed to remove autostart entry before uninstall: ${autostartCleanup?.message ?? 'autostart cleanup failed'}`)
       }
@@ -2644,6 +2704,14 @@ export class GatewayManager {
         host,
         port,
       })
+      if (resolvedMode === 'web' && resolvedProfile !== 'web' && !(await pathExists(join(resolvedDshHome, 'profiles', resolvedProfile, 'package.json')))) {
+        steps.push({
+          step: 'init_web_profile',
+          status: 'preview',
+          profileName: resolvedProfile,
+          template: 'web',
+        })
+      }
       for (const item of resolvedPluginPlan) {
         steps.push({
           step: item.packageName === '@xiaoxing/gateway' ? 'install_gateway' : 'install_plugin',
@@ -2732,6 +2800,40 @@ export class GatewayManager {
       })
     }
     steps.push({ step: 'register_instance', status: 'ok', instanceId: registered.instance.id, updatedExisting: Boolean(registered.updatedExisting) })
+
+    // Step 3b (BUG-02): Initialize custom-named Web profiles from official `web` template before installing plugins or starting.
+    if (resolvedMode === 'web') {
+      const initProfRes = await this._ensureWebProfileTemplate(registered.instance, registered.installation, registered.profile, { dryRun: false })
+      if (!initProfRes.ok) {
+        steps.push({
+          step: 'init_web_profile',
+          status: 'error',
+          profileName: resolvedProfile,
+          template: 'web',
+          result: initProfRes,
+        })
+        return {
+          ok: false,
+          code: initProfRes.code || 'PROFILE_INIT_FAILED',
+          message: initProfRes.message || `Failed to initialize custom web profile "${resolvedProfile}" from official web template.`,
+          mode: resolvedMode,
+          channel: dshTarget.channel,
+          steps,
+          instance: registered.instance,
+          installation: registered.installation,
+          profile: registered.profile,
+        }
+      }
+      if (initProfRes.initialized) {
+        steps.push({
+          step: 'init_web_profile',
+          status: 'ok',
+          profileName: resolvedProfile,
+          template: 'web',
+          command: initProfRes.command,
+        })
+      }
+    }
 
     // Step 4: Install selected @xiaoxing/* suite plugins into the profile via official DSH plugin CLI
     let gatewayResult = null
@@ -2886,6 +2988,23 @@ export class GatewayManager {
   }
 
   // --- Xiaoxing Suite Plugin Operations (Strictly `@xiaoxing/*` via official DSH CLI) ---
+
+  /**
+   * Ensure a custom-named Web profile (`mode === 'web'` and `profile.name !== 'web'`)
+   * is initialized from DSH's official `web` template (`@deepseek-ai/dsh-web-app`) when
+   * `<profileDir>/package.json` does not yet exist on disk (BUG-02).
+   */
+  async _ensureWebProfileTemplate(instance, installation, profile, { dryRun = false } = {}) {
+    if (instance?.mode !== 'web') return { ok: true, skipped: true, reason: 'non_web_mode' }
+    if (!profile?.name || profile.name === 'web') return { ok: true, skipped: true, reason: 'default_web_profile' }
+    if (profile.profileDir && await pathExists(join(profile.profileDir, 'package.json'))) {
+      return { ok: true, skipped: true, reason: 'already_initialized' }
+    }
+    if (typeof this.platform?.initWebProfile !== 'function') {
+      return { ok: true, skipped: true, reason: 'adapter_unsupported' }
+    }
+    return this.platform.initWebProfile(installation, profile, { dryRun })
+  }
 
   async _readInstalledPluginArtifact(profileDir, packageName, spec) {
     const modDir = join(profileDir, 'node_modules', ...packageName.split('/'))
@@ -3164,6 +3283,15 @@ export class GatewayManager {
         if (action === 'install' || action === 'update' || action === 'rollback') {
           let installSpec = resolvedSpec
           if (!dryRun) {
+            if (instance.mode === 'web' && (action === 'install' || action === 'update')) {
+              const initProfRes = await this._ensureWebProfileTemplate(instance, installation, profile, { dryRun: false })
+              if (!initProfRes.ok) {
+                throw makeError(
+                  initProfRes.code || 'PROFILE_INIT_FAILED',
+                  initProfRes.message || `Failed to initialize custom web profile "${profile.name}" from official web template.`,
+                )
+              }
+            }
             // Rollback NEVER refreshes a pinned SHA or falls back to a mutable branch!
             // Update only refreshes mutable branch specs (or when caller explicitly sets allowRefreshPinned).
             const isRollback = action === 'rollback'
