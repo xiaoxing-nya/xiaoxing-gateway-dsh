@@ -14,6 +14,7 @@ const TEST_FILES = [
   'client-contract.test.mjs',
   'reliability-audit.test.mjs',
   'reliability-audit-r2.test.mjs',
+  'reliability-audit-r3.test.mjs',
 ]
 
 for (const name of TEST_FILES) {

@@ -736,6 +736,46 @@ export function createPlatformAdapter(overrides = {}) {
       return dedup
     },
 
+    /**
+     * Independently read the ACTUAL installed DSH version from disk (never trusting registry metadata).
+     * - `web-cli`: reads `<installDir>/node_modules/@deepseek-ai/dsh/package.json`.
+     * - `desktop`: reads `resources/app.asar` (or macOS `Contents/Resources/app.asar`) or falls back to `detectExistingInstallations()`.
+     * Returns `null` when the actual on-disk version cannot be verified.
+     */
+    async readInstalledDshVersion(installation) {
+      if (typeof overrides.readInstalledDshVersion === 'function') {
+        return overrides.readInstalledDshVersion(installation)
+      }
+      if (!installation || typeof installation !== 'object') return null
+      if (installation.kind === 'web-cli') {
+        if (!installation.installDir) return null
+        const pkg = await readJsonSafe(join(installation.installDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+        if (pkg.exists && !pkg.error && typeof pkg.value?.version === 'string' && pkg.value.version.trim()) {
+          return pkg.value.version.trim()
+        }
+        return null
+      }
+      if (installation.kind === 'desktop') {
+        if (installation.installDir) {
+          const asarCandidates = platform === 'darwin'
+            ? [join(installation.installDir, 'Contents', 'Resources', 'app.asar'), join(installation.installDir, 'resources', 'app.asar')]
+            : [join(installation.installDir, 'resources', 'app.asar'), join(installation.installDir, 'Contents', 'Resources', 'app.asar')]
+          for (const asarPath of asarCandidates) {
+            if (await pathExists(asarPath)) {
+              const ver = await readDesktopAsarVersion(asarPath)
+              if (ver) return ver
+            }
+          }
+        }
+        const detected = (await this.detectExistingInstallations()).find(item => item.kind === 'desktop')
+        if (detected && typeof detected.version === 'string' && detected.version.trim() && detected.version !== 'unknown') {
+          return detected.version.trim()
+        }
+        return null
+      }
+      return null
+    },
+
     async checkExecutableExists(targetPath) {
       if (!targetPath) return false
       return pathExists(targetPath)

@@ -26,4 +26,8 @@
   - 完整 CLI 升级事务与严格回退顺序（R2-03 / R2-07）：运行中实例确认（`--yes`）后维护停机（保留 `desiredState`）、升级、启动验证及失败自动回退；停止实例升级保持停止并持久化 `pendingVerification` 恢复点，首次 `start` 继续验证并在失败时自动回退；共享安装拒绝擅自停掉兄弟实例并完整列出受影响实例及原运行意愿；`transactions.mjs` 与 `manager.mjs` 严格按“停故障版本 → 恢复旧程序 → 恢复本次范围配置快照（不触碰用户数据）→ 按原状态启动 → 验证最终状态”顺序回退。
   - 插件历史与宿主健康版本提交纪律（R2-04 / R2-05）：插件安装/待生效/已验证/失败状态分离，默认回退只选最近不同已验证制品且不再吞掉注册表写入错误；`setup`、升级与首次启动统一经 `_commitHealthyVersion` 仅在真实健康验证通过后晋升 `healthyVersions`。
   - Windows 登录任务活体进程识别（R2-06）：新增基于 `Win32_Process` 与 `verifyProcessOwnership` 的活体进程发现（兼容 `.cmd` 带引号参数并跳过壳包装器与 Electron 子进程），覆盖重新登录、旧 PID 失效/被复用与启动器已退出场景，精准拦截重复启动/升级并防止误杀归属不明进程。
-- 完成 7 套 42 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 Windows 与 CNB Debian 13 Linux 空白环境中完成阶段实机验收（详见 `docs/acceptance-matrix.md`）。
+- 完成第三轮复审可靠性专项整改（R3-01 至 R3-07，详见 `docs/acceptance-matrix.md`）：
+  - Desktop 真实就绪验证与真实回退闭环（R3-01 / R3-02）：`platform.mjs` 新增独立磁盘版本读取 `readInstalledDshVersion`；`manager.mjs` 统一 `_waitForInstanceReady`（同时覆盖 Web 与 Desktop 限时就绪校验，拒绝崩溃/持续 `starting`/`unknown`/`degraded`/超时/磁盘版本不符，仅操作期等待、零常驻）与 `_restorePreviousDshProgram`（在线升级回退与停机首次启动恢复共用：确认故障进程已停 → 恢复固定旧制品 A → 独立核验磁盘实际版本 === A → 恢复范围配置快照 → 按原运行意愿启动并验证；无法恢复或磁盘版本不符时保留现场，绝不伪造登记版本、健康历史或恢复成功）。
+  - 运行验证异常统一回退与检查点重入幂等（R3-03 / R3-05）：`runner.mjs` 在 `runRestartAndVerify` 及停机磁盘校验中统一捕获异常进入单次固定恢复流程（A 验证抛错明确报 `recovery_failed` 不递归）；进入 `installing` 前先固化可变分支到不可变目标 SHA，重入先按磁盘真实状态判定（已是 B 跳过安装继续验证、仍是完整 A 安装固定目标、部分写入/损坏/不明拒绝重复安装并转恢复），并补齐重入次数上限与恢复中断防循环。
+  - 独立模块指纹与可信历史纪律（R3-04 / R3-06 / R3-07）：`release.mjs` 与 `index.js` 改用独立于 Profile 依赖声明的模块文件内容 SHA-256 指纹及 `pnpm-lock.yaml` 已解析 tarball / `gitHead` 核验同版本不同提交（证据不足只报未验证）；旧版仅带安装时 `verifiedAt` 的插件记录统一保留为 `legacy_unverified` 不参与自动回退，须经运行验证重新晋升；被动 `getStatus()` 仅更新 `lastHealthyAt`，不再越权晋升未验证登记版本或清除共享安装其它实例的 `pendingVerification`。
+- 完成 8 套 49 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 Windows 与 CNB Debian 13 Linux 空白环境中完成阶段实机验收（详见 `docs/acceptance-matrix.md`）。

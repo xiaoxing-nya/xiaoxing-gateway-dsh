@@ -10,7 +10,7 @@
 
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { pathExists, readJsonSafe } from './fs-atomic.mjs'
 
@@ -891,4 +891,134 @@ export async function resolveOfflineArtifact(artifactSpec, offlineDir) {
     ...verification,
     resolvedPath,
   }
+}
+
+const FINGERPRINT_ROOT_FILES = ['client.js', 'cordis.patch.yml', 'icon.svg', 'index.js', 'package.json']
+const FINGERPRINT_SUBDIRS = ['deploy', 'lib']
+const FINGERPRINT_EXT_RE = /\.(?:js|mjs|cjs|json|yml|yaml)$/iu
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/iu
+
+async function collectRelativeSourceFiles(rootDir, relDir, out) {
+  const fullDir = join(rootDir, relDir)
+  let entries
+  try {
+    entries = await readdir(fullDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name))
+  for (const ent of entries) {
+    if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'tests') continue
+    const relPath = `${relDir}/${ent.name}`
+    if (ent.isDirectory()) {
+      await collectRelativeSourceFiles(rootDir, relPath, out)
+    } else if (ent.isFile() && FINGERPRINT_EXT_RE.test(ent.name)) {
+      out.push(relPath)
+    }
+  }
+}
+
+/**
+ * Compute a deterministic SHA-256 content fingerprint directly from the ACTUAL installed/loaded
+ * package directory files, completely independent of any Profile `package.json` dependency spec (R3-04).
+ * Also reads module-local commit metadata (`gitHead` / `commitSha` / `xiaoxingCommit`) if present.
+ *
+ * @param {string} packageDir
+ */
+export async function computePackageContentFingerprint(packageDir) {
+  if (typeof packageDir !== 'string' || !packageDir.trim()) {
+    return { ok: false, fingerprint: null, fileCount: 0, moduleDir: null, moduleVersion: null, moduleCommitSha: null }
+  }
+  const resolvedDir = await realpath(packageDir).catch(() => resolve(packageDir))
+  if (!(await pathExists(resolvedDir))) {
+    return { ok: false, fingerprint: null, fileCount: 0, moduleDir: resolvedDir, moduleVersion: null, moduleCommitSha: null }
+  }
+  const pkgRead = await readJsonSafe(join(resolvedDir, 'package.json'))
+  const moduleVersion = pkgRead.exists && !pkgRead.error && typeof pkgRead.value?.version === 'string' && pkgRead.value.version.trim()
+    ? pkgRead.value.version.trim()
+    : null
+  const rawCommit = pkgRead.exists && !pkgRead.error && pkgRead.value && typeof pkgRead.value === 'object'
+    ? (pkgRead.value.gitHead ?? pkgRead.value.commitSha ?? pkgRead.value.xiaoxingCommit ?? null)
+    : null
+  const moduleCommitSha = typeof rawCommit === 'string' && FULL_COMMIT_SHA_RE.test(rawCommit.trim())
+    ? rawCommit.trim().toLowerCase()
+    : null
+
+  const relFiles = []
+  for (const name of FINGERPRINT_ROOT_FILES) {
+    if (await pathExists(join(resolvedDir, name))) {
+      relFiles.push(name)
+    }
+  }
+  for (const sub of FINGERPRINT_SUBDIRS) {
+    await collectRelativeSourceFiles(resolvedDir, sub, relFiles)
+  }
+  relFiles.sort()
+
+  if (relFiles.length === 0) {
+    return { ok: false, fingerprint: null, fileCount: 0, moduleDir: resolvedDir, moduleVersion, moduleCommitSha }
+  }
+
+  const hash = createHash('sha256')
+  let hashedCount = 0
+  for (const rel of relFiles) {
+    try {
+      const bytes = await readFile(join(resolvedDir, rel))
+      hash.update(rel)
+      hash.update('\0')
+      hash.update(bytes)
+      hash.update('\0')
+      hashedCount += 1
+    } catch {
+      return { ok: false, fingerprint: null, fileCount: hashedCount, moduleDir: resolvedDir, moduleVersion, moduleCommitSha }
+    }
+  }
+  return {
+    ok: hashedCount > 0,
+    fingerprint: hashedCount > 0 ? `sha256:${hash.digest('hex')}` : null,
+    fileCount: hashedCount,
+    moduleDir: resolvedDir,
+    moduleVersion,
+    moduleCommitSha,
+  }
+}
+
+/**
+ * Inspect resolved tarball commit SHA for `packageName` from pnpm lockfiles (`pnpm-lock.yaml` or
+ * `node_modules/.pnpm/lock.yaml`), ignoring declared `specifier:` lines (R3-04).
+ * Returns lowercase 40-hex SHA or `null` if unavailable.
+ *
+ * @param {string} profileDir
+ * @param {string} [packageName='@xiaoxing/gateway']
+ */
+export async function readPnpmLockResolvedPackageSha(profileDir, packageName = '@xiaoxing/gateway') {
+  if (typeof profileDir !== 'string' || !profileDir.trim()) return null
+  const candidates = [
+    join(profileDir, 'node_modules', '.pnpm', 'lock.yaml'),
+    join(profileDir, 'pnpm-lock.yaml'),
+  ]
+  const escapedPkg = packageName.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  for (const lockPath of candidates) {
+    let text
+    try {
+      text = await readFile(lockPath, 'utf8')
+    } catch {
+      continue
+    }
+    // 1. Importer resolved `version:` line under `'@xiaoxing/gateway':` (never `specifier:`!)
+    const importerRe = new RegExp(`['"]?${escapedPkg}['"]?:[\\r\\n]+(?:[ \\t]+[^\\r\\n]*[\\r\\n]+)*?[ \\t]+version:\\s*['"]?(https?:\\/\\/[^\\s'"]+)['"]?`, 'u')
+    const impMatch = importerRe.exec(text)
+    if (impMatch?.[1]) {
+      const sha = parseGitHubSpec(impMatch[1])?.pinnedSha?.toLowerCase() ?? null
+      if (sha) return sha
+    }
+    // 2. Packages table key `'@xiaoxing/gateway@https://.../archive/<sha>.tar.gz':`
+    const pkgKeyRe = new RegExp(`['"]?${escapedPkg}@(https?:\\/\\/[^'")\\s]+)['"]?`, 'u')
+    const pkgMatch = pkgKeyRe.exec(text)
+    if (pkgMatch?.[1]) {
+      const sha = parseGitHubSpec(pkgMatch[1])?.pinnedSha?.toLowerCase() ?? null
+      if (sha) return sha
+    }
+  }
+  return null
 }

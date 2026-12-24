@@ -18,7 +18,7 @@ import { runCliCommand } from '../deploy/core/cli.mjs'
 import { GatewayManager } from '../deploy/core/manager.mjs'
 import { createPlatformAdapter, describePlatformCapabilities } from '../deploy/core/platform.mjs'
 import { evaluateInstanceStatus } from '../deploy/core/process-probe.mjs'
-import { resolveGitHubTarballSpec } from '../deploy/core/release.mjs'
+import { computePackageContentFingerprint, resolveGitHubTarballSpec } from '../deploy/core/release.mjs'
 import { executeOneShotTask } from '../deploy/core/runner.mjs'
 import { XiaoxingCommandsService } from '../lib/commands/registry.js'
 import { SuitePluginCoordinator } from '../lib/host/plugin-suite.js'
@@ -69,6 +69,8 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
       async startInstance(_inst, _instl, _prof, opts = {}) {
         runningPid = process.pid
         await mkdir(join(stateDir, 'runtime'), { recursive: true })
+        const gwModDir = join(profileDir, 'node_modules', '@xiaoxing', 'gateway')
+        const fp = await computePackageContentFingerprint(gwModDir)
         await writeFile(join(stateDir, 'runtime', 'boot-receipt-web-main.json'), JSON.stringify({
           schemaVersion: 1,
           instanceId: 'web-main',
@@ -78,8 +80,9 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
           bootedAt: new Date().toISOString(),
           bootNonce: opts.bootNonce ?? null,
           gatewayVersion: '0.1.0',
-          gatewaySpec: activeSpec,
-          gatewaySha: activeSpec.includes(SHA_A) ? SHA_A : SHA_B,
+          moduleDir: fp.moduleDir,
+          moduleFingerprint: fp.fingerprint,
+          moduleCommitSha: fp.moduleCommitSha,
           gatewayLoaded: true,
         }) + '\n')
         return { ok: true, pid: runningPid, bootNonce: opts.bootNonce ?? null, commandHint: '--profile web' }
@@ -91,6 +94,7 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
       async runDshPluginCli(_instl, prof, args) {
         recordedAddSpecs.push(args[1])
         activeSpec = args[1]
+        const sha = activeSpec.includes(SHA_A) ? SHA_A : SHA_B
         const gwModDir = join(prof.profileDir, 'node_modules', '@xiaoxing', 'gateway')
         await mkdir(gwModDir, { recursive: true })
         await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({
@@ -100,6 +104,7 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
         await writeFile(join(gwModDir, 'package.json'), JSON.stringify({
           name: '@xiaoxing/gateway',
           version: '0.1.0',
+          gitHead: sha,
         }) + '\n')
         return { ok: true, exitCode: 0, command: ['dsh', ...args] }
       },

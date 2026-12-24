@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { readJsonSafe, writeJsonAtomic } from './deploy/core/fs-atomic.mjs'
-import { parseGitHubSpec } from './deploy/core/release.mjs'
+import { computePackageContentFingerprint } from './deploy/core/release.mjs'
 import { registerBuiltinGatewayCommands } from './lib/commands/builtin-commands.js'
 import { COMMANDS_CHANGED_EVENT, COMMANDS_READY_EVENT, COMMANDS_SERVICE_KEY, PROTOCOL_VERSION } from './lib/commands/protocol.js'
 import { XiaoxingCommandsService } from './lib/commands/registry.js'
@@ -210,17 +210,17 @@ export function apply(ctx, config = {}) {
               instanceId = inspected?.currentInstance?.id ?? undefined
             }
             if (!instanceId) return
-            const ownPkgPath = join(dirname(fileURLToPath(import.meta.url)), 'package.json')
-            const ownPkg = await readJsonSafe(ownPkgPath)
-            const gatewayVersion = ownPkg.exists && !ownPkg.error && typeof ownPkg.value?.version === 'string'
-              ? ownPkg.value.version
-              : null
-            const profPkg = await readJsonSafe(join(bridge.getProfileDir(), 'package.json'))
-            const deps = profPkg.exists && !profPkg.error && profPkg.value && typeof profPkg.value === 'object'
-              ? { ...(profPkg.value.optionalDependencies ?? {}), ...(profPkg.value.dependencies ?? {}) }
-              : {}
-            const gatewaySpec = typeof deps['@xiaoxing/gateway'] === 'string' ? deps['@xiaoxing/gateway'] : null
-            const gatewaySha = gatewaySpec ? (parseGitHubSpec(gatewaySpec)?.pinnedSha ?? null) : null
+            // R3-04: Derive artifact identity directly from the ACTUAL loaded module directory & files,
+            // NEVER from Profile `package.json` dependency declarations!
+            const ownDir = dirname(fileURLToPath(import.meta.url))
+            const modFp = await computePackageContentFingerprint(ownDir)
+            let gatewayVersion = modFp.moduleVersion
+            if (!gatewayVersion) {
+              const ownPkg = await readJsonSafe(join(ownDir, 'package.json'))
+              gatewayVersion = ownPkg.exists && !ownPkg.error && typeof ownPkg.value?.version === 'string'
+                ? ownPkg.value.version
+                : null
+            }
             const receiptPath = join(stateDir, 'runtime', `boot-receipt-${instanceId}.json`)
             await writeJsonAtomic(receiptPath, {
               schemaVersion: 1,
@@ -231,8 +231,9 @@ export function apply(ctx, config = {}) {
               bootedAt: new Date().toISOString(),
               bootNonce: optionalString(process.env.XIAOXING_GATEWAY_BOOT_NONCE) ?? null,
               gatewayVersion,
-              gatewaySpec,
-              gatewaySha,
+              moduleDir: modFp.moduleDir ?? ownDir,
+              moduleFingerprint: modFp.ok ? modFp.fingerprint : null,
+              moduleCommitSha: modFp.moduleCommitSha ?? null,
               gatewayLoaded: true,
             })
           } catch (receiptErr) {

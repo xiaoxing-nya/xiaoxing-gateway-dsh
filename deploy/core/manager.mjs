@@ -27,9 +27,11 @@ import { checkPidAlive, evaluateInstanceStatus, probeHttpEndpoint, verifyProcess
 import { safeErrorMessage } from './redact.mjs'
 import {
   checkDshCompatibility,
+  computePackageContentFingerprint,
   findXiaoxingCatalogEntry,
   loadReleaseManifest,
   parseGitHubSpec,
+  readPnpmLockResolvedPackageSha,
   resolveDshChannelTarget,
   resolveGitHubTarballSpec,
   resolveOfflineArtifact,
@@ -116,19 +118,35 @@ function normalizePluginArtifactKey(spec, sha = null) {
   }
 }
 
+/**
+ * Normalize a plugin history entry so legacy Round-1 entries (which wrote `verifiedAt` at install time
+ * without a `status` or runtime verification proof) are preserved as `legacy_unverified` and NEVER
+ * trusted as runtime-verified recovery candidates until re-verified (R3-06).
+ */
+function normalizePluginHistoryEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  if (!entry.status) {
+    return {
+      ...entry,
+      status: 'legacy_unverified',
+      legacyVerifiedAt: entry.legacyVerifiedAt ?? entry.verifiedAt ?? null,
+      verifiedAt: null,
+    }
+  }
+  return { ...entry }
+}
+
 function isPluginEntryVerified(entry) {
   if (!entry || typeof entry !== 'object') return false
-  if (entry.status === 'verified') return true
-  if (entry.status === 'failed' || entry.status === 'pending_verification') return false
-  return Boolean(entry.verifiedAt)
+  return entry.status === 'verified' && Boolean(entry.verifiedAt)
 }
 
 /**
- * Strict 4-pillar runtime verification for `@xiaoxing/gateway` (R2-02):
+ * Strict 4-pillar runtime verification for `@xiaoxing/gateway` (R2-02 & R3-04):
  * 1. `installRecord`: Profile `package.json` exists, is valid JSON, and records `@xiaoxing/gateway`.
- * 2. `artifactIdentity`: Installed `node_modules/@xiaoxing/gateway/package.json` exists, is valid, and matches expected version / SHA / spec.
+ * 2. `artifactIdentity`: Installed `node_modules/@xiaoxing/gateway` exists, has valid manifest, deterministic content fingerprint, and independent commit proof (module `gitHead`/`commitSha`, `pnpm-lock.yaml` resolved tarball, or expected fingerprint — NEVER trusting Profile `package.json` alone for same-version SHA!).
  * 3. `hostReady`: Target DSH host instance reports genuine `healthy` runtime status.
- * 4. `gatewayLoaded`: One-shot startup boot receipt (`runtime/boot-receipt-<id>.json`) exists, is valid, and matches this launch (PID, freshness, nonce, instance, profile, version, SHA).
+ * 4. `gatewayLoaded`: One-shot startup boot receipt (`runtime/boot-receipt-<id>.json`) exists, is valid, matches this launch (PID, freshness, nonce, instance, profile, version), AND carries an independent `moduleFingerprint` matching the actual installed artifact on disk.
  *
  * Missing or unreadable evidence NEVER passes — unverified always fails cleanly.
  */
@@ -140,6 +158,8 @@ export async function verifyGatewayEvidence({
   expectedSpec = null,
   expectedVersion = null,
   expectedSha = null,
+  expectedFingerprint = null,
+  forbiddenFingerprint = null,
   expectedBootNonce = null,
   launchStartedAt = null,
   waitTimeoutMs = 0,
@@ -154,6 +174,12 @@ export async function verifyGatewayEvidence({
     (typeof expectedSha === 'string' && expectedSha.trim() ? expectedSha.trim() : null)
     ?? (normExpectedSpec ? parseGitHubSpec(normExpectedSpec)?.pinnedSha ?? null : null)
   )?.toLowerCase() ?? null
+  const normExpectedFp = typeof expectedFingerprint === 'string' && expectedFingerprint.trim()
+    ? expectedFingerprint.trim().toLowerCase()
+    : null
+  const normForbiddenFp = typeof forbiddenFingerprint === 'string' && forbiddenFingerprint.trim()
+    ? forbiddenFingerprint.trim().toLowerCase()
+    : null
 
   const profileDir = typeof profile?.profileDir === 'string' && profile.profileDir.trim() ? profile.profileDir.trim() : null
   let installRecord
@@ -183,7 +209,8 @@ export async function verifyGatewayEvidence({
   if (!installRecord.ok) {
     artifactIdentity = { ok: false, reason: 'Cannot verify artifact identity without a valid install record.' }
   } else {
-    const modPkgPath = join(profileDir, 'node_modules', '@xiaoxing', 'gateway', 'package.json')
+    const modDir = join(profileDir, 'node_modules', '@xiaoxing', 'gateway')
+    const modPkgPath = join(modDir, 'package.json')
     const modPkg = await readJsonSafe(modPkgPath)
     if (!modPkg.exists) {
       artifactIdentity = { ok: false, packageJsonPath: modPkgPath, reason: `Installed @xiaoxing/gateway manifest missing at ${modPkgPath}.` }
@@ -195,40 +222,98 @@ export async function verifyGatewayEvidence({
       const installedVersion = typeof modPkg.value.version === 'string' && modPkg.value.version.trim()
         ? modPkg.value.version.trim()
         : null
-      const installedSha = parseGitHubSpec(installRecord.recordedSpec)?.pinnedSha?.toLowerCase() ?? null
+      const recordedSpecSha = parseGitHubSpec(installRecord.recordedSpec)?.pinnedSha?.toLowerCase() ?? null
+      const diskFp = await computePackageContentFingerprint(modDir)
+      const moduleCommitSha = diskFp.moduleCommitSha
+      const lockfileSha = await readPnpmLockResolvedPackageSha(profileDir, '@xiaoxing/gateway')
+      const independentConflict = Boolean(moduleCommitSha && lockfileSha && moduleCommitSha !== lockfileSha)
+      const independentSha = moduleCommitSha ?? lockfileSha ?? null
       if (!installedVersion) {
         artifactIdentity = { ok: false, packageJsonPath: modPkgPath, reason: 'Installed @xiaoxing/gateway manifest is missing a valid version.' }
+      } else if (!diskFp.ok || !diskFp.fingerprint) {
+        artifactIdentity = { ok: false, packageJsonPath: modPkgPath, reason: 'Unable to compute content fingerprint for installed @xiaoxing/gateway files.' }
+      } else if (independentConflict) {
+        artifactIdentity = {
+          ok: false,
+          installedVersion,
+          moduleCommitSha,
+          lockfileSha,
+          fingerprint: diskFp.fingerprint,
+          reason: `Conflicting independent commit evidence: module metadata has ${moduleCommitSha}, pnpm lockfile has ${lockfileSha}.`,
+        }
       } else if (normExpectedVersion && installedVersion !== normExpectedVersion) {
         artifactIdentity = {
           ok: false,
           installedVersion,
-          installedSha,
+          installedSha: independentSha,
+          fingerprint: diskFp.fingerprint,
           recordedSpec: installRecord.recordedSpec,
           reason: `Target @xiaoxing/gateway version mismatch: expected ${normExpectedVersion}, found ${installedVersion}.`,
-        }
-      } else if (normExpectedSha && installedSha !== normExpectedSha) {
-        artifactIdentity = {
-          ok: false,
-          installedVersion,
-          installedSha,
-          recordedSpec: installRecord.recordedSpec,
-          reason: `Target @xiaoxing/gateway commit SHA mismatch: expected ${normExpectedSha}, found ${installedSha ?? 'none'}.`,
         }
       } else if (normExpectedSpec && /^https?:\/\//iu.test(normExpectedSpec) && installRecord.recordedSpec !== normExpectedSpec) {
         artifactIdentity = {
           ok: false,
           installedVersion,
-          installedSha,
+          installedSha: independentSha,
+          fingerprint: diskFp.fingerprint,
           recordedSpec: installRecord.recordedSpec,
           reason: `Target @xiaoxing/gateway spec mismatch: expected ${normExpectedSpec}, found ${installRecord.recordedSpec}.`,
         }
+      } else if (normExpectedSha && recordedSpecSha && recordedSpecSha !== normExpectedSha) {
+        artifactIdentity = {
+          ok: false,
+          installedVersion,
+          installedSha: independentSha,
+          fingerprint: diskFp.fingerprint,
+          recordedSpec: installRecord.recordedSpec,
+          reason: `Profile @xiaoxing/gateway commit SHA mismatch: expected ${normExpectedSha}, found ${recordedSpecSha}.`,
+        }
+      } else if (normExpectedFp && diskFp.fingerprint.toLowerCase() !== normExpectedFp) {
+        artifactIdentity = {
+          ok: false,
+          installedVersion,
+          installedSha: independentSha,
+          fingerprint: diskFp.fingerprint,
+          recordedSpec: installRecord.recordedSpec,
+          reason: `Installed @xiaoxing/gateway content fingerprint mismatch: expected ${normExpectedFp}, found ${diskFp.fingerprint}.`,
+        }
+      } else if (normForbiddenFp && diskFp.fingerprint.toLowerCase() === normForbiddenFp) {
+        artifactIdentity = {
+          ok: false,
+          installedVersion,
+          installedSha: independentSha,
+          fingerprint: diskFp.fingerprint,
+          recordedSpec: installRecord.recordedSpec,
+          reason: `Installed @xiaoxing/gateway content fingerprint (${diskFp.fingerprint}) did not change from previous artifact.`,
+        }
+      } else if (normExpectedSha && independentSha && independentSha !== normExpectedSha) {
+        artifactIdentity = {
+          ok: false,
+          installedVersion,
+          installedSha: independentSha,
+          fingerprint: diskFp.fingerprint,
+          recordedSpec: installRecord.recordedSpec,
+          reason: `Independent @xiaoxing/gateway commit SHA mismatch: expected ${normExpectedSha}, found ${independentSha}.`,
+        }
+      } else if (normExpectedSha && !independentSha && !normExpectedFp) {
+        artifactIdentity = {
+          ok: false,
+          installedVersion,
+          installedSha: null,
+          fingerprint: diskFp.fingerprint,
+          recordedSpec: installRecord.recordedSpec,
+          reason: `Insufficient independent evidence to verify commit SHA ${normExpectedSha} beyond profile package.json declaration (missing module gitHead/commitSha, pnpm lockfile resolved tarball, and expected fingerprint).`,
+        }
       } else {
+        const verifiedSha = independentSha ?? (normExpectedFp ? normExpectedSha : null)
         artifactIdentity = {
           ok: true,
           installedVersion,
-          installedSha,
+          installedSha: verifiedSha,
+          fingerprint: diskFp.fingerprint,
+          moduleDir: diskFp.moduleDir,
           recordedSpec: installRecord.recordedSpec,
-          artifactKey: installedSha ? `sha:${installedSha}` : `spec:${installRecord.recordedSpec}`,
+          artifactKey: (verifiedSha ?? recordedSpecSha) ? `sha:${verifiedSha ?? recordedSpecSha}` : `spec:${installRecord.recordedSpec}`,
         }
       }
     }
@@ -310,20 +395,63 @@ export async function verifyGatewayEvidence({
         reason: `Loaded gateway version (${r.gatewayVersion ?? 'none'}) does not match target (${wantVer}).`,
       }
     }
-    const wantSha = normExpectedSha ?? (artifactIdentity.ok ? artifactIdentity.installedSha : null)
-    const receiptSha = typeof r.gatewaySha === 'string' && r.gatewaySha.trim() ? r.gatewaySha.trim().toLowerCase() : null
-    if (wantSha && receiptSha !== wantSha) {
+    // R3-04: Bind loaded runtime artifact via independent module content fingerprint (NEVER trusting Profile dependency declaration!)
+    const receiptFp = typeof r.moduleFingerprint === 'string' && /^sha256:[0-9a-f]{64}$/iu.test(r.moduleFingerprint.trim())
+      ? r.moduleFingerprint.trim().toLowerCase()
+      : null
+    if (!receiptFp) {
       return {
         ok: false,
         receiptPath,
-        reason: `Loaded gateway commit SHA (${receiptSha ?? 'none'}) does not match target (${wantSha}).`,
+        reason: 'Boot receipt is missing a valid independent moduleFingerprint; cannot prove which gateway build actually loaded.',
       }
     }
-    if (normExpectedSpec && /^https?:\/\//iu.test(normExpectedSpec) && r.gatewaySpec !== normExpectedSpec) {
+    if (artifactIdentity.ok && artifactIdentity.fingerprint && receiptFp !== artifactIdentity.fingerprint.toLowerCase()) {
       return {
         ok: false,
         receiptPath,
-        reason: `Loaded gateway spec (${r.gatewaySpec ?? 'none'}) does not match target (${normExpectedSpec}).`,
+        reason: `Loaded gateway module fingerprint (${receiptFp}) does not match installed disk artifact (${artifactIdentity.fingerprint}); stale or different commit loaded.`,
+      }
+    }
+    if (normExpectedFp && receiptFp !== normExpectedFp) {
+      return {
+        ok: false,
+        receiptPath,
+        reason: `Loaded gateway module fingerprint (${receiptFp}) does not match expected target (${normExpectedFp}).`,
+      }
+    }
+    if (normForbiddenFp && receiptFp === normForbiddenFp) {
+      return {
+        ok: false,
+        receiptPath,
+        reason: `Loaded gateway module fingerprint (${receiptFp}) matches previous artifact; target build did not activate.`,
+      }
+    }
+    const wantSha = normExpectedSha ?? (artifactIdentity.ok ? artifactIdentity.installedSha : null)
+    const receiptCommitSha = typeof r.moduleCommitSha === 'string' && r.moduleCommitSha.trim()
+      ? r.moduleCommitSha.trim().toLowerCase()
+      : (typeof r.gatewaySha === 'string' && r.gatewaySha.trim() ? r.gatewaySha.trim().toLowerCase() : null)
+    if (wantSha && receiptCommitSha && receiptCommitSha !== wantSha) {
+      return {
+        ok: false,
+        receiptPath,
+        reason: `Loaded gateway commit SHA (${receiptCommitSha}) does not match target (${wantSha}).`,
+      }
+    }
+    if (typeof r.moduleDir === 'string' && r.moduleDir.trim() && artifactIdentity.ok && artifactIdentity.moduleDir) {
+      if (resolve(r.moduleDir.trim()) !== resolve(artifactIdentity.moduleDir)) {
+        return {
+          ok: false,
+          receiptPath,
+          reason: `Loaded gateway module directory (${r.moduleDir}) does not match installed profile module directory (${artifactIdentity.moduleDir}).`,
+        }
+      }
+    }
+    if (normExpectedSpec && /^https?:\/\//iu.test(normExpectedSpec) && typeof r.gatewaySpec === 'string' && r.gatewaySpec.trim() && r.gatewaySpec !== normExpectedSpec) {
+      return {
+        ok: false,
+        receiptPath,
+        reason: `Loaded gateway spec (${r.gatewaySpec}) does not match target (${normExpectedSpec}).`,
       }
     }
     return {
@@ -333,8 +461,9 @@ export async function verifyGatewayEvidence({
       bootedAt: r.bootedAt,
       bootNonce: r.bootNonce ?? null,
       gatewayVersion: r.gatewayVersion ?? null,
-      gatewaySpec: r.gatewaySpec ?? null,
-      gatewaySha: receiptSha,
+      moduleDir: r.moduleDir ?? null,
+      moduleFingerprint: receiptFp,
+      moduleCommitSha: receiptCommitSha,
     }
   }
 
@@ -704,8 +833,9 @@ export class GatewayManager {
   }
 
   /**
-   * Unified healthy-version commit rule shared by `setup`, `dsh upgrade`, `start`, and `getStatus` (R2-05).
-   * Never promotes an unverified version before runtime health succeeds.
+   * Unified healthy-version commit rule shared by `setup --start`, `dsh upgrade`, and verified `start` (R2-05 & R3-07).
+   * Never promotes an unverified version before runtime health succeeds, and binds `pendingVerification`
+   * clearing to the target instance and verified target version.
    */
   async _commitHealthyVersion(installationId, version, { instanceId = null, lastHealthyAt = null, clearPending = true } = {}) {
     if (!installationId || !version || version === 'unknown') return
@@ -720,7 +850,11 @@ export class GatewayManager {
       if (instl) {
         if (!Array.isArray(instl.healthyVersions)) instl.healthyVersions = []
         if (!instl.healthyVersions.includes(version)) instl.healthyVersions.push(version)
-        if (clearPending && instl.pendingVerification?.targetVersion === version) {
+        if (
+          clearPending
+          && instl.pendingVerification?.targetVersion === version
+          && (!instl.pendingVerification.instanceId || !instanceId || instl.pendingVerification.instanceId === instanceId)
+        ) {
           instl.pendingVerification = null
         }
       }
@@ -741,22 +875,67 @@ export class GatewayManager {
       expectedSpec: options.expectedSpec ?? null,
       expectedVersion: options.expectedVersion ?? null,
       expectedSha: options.expectedSha ?? null,
+      expectedFingerprint: options.expectedFingerprint ?? null,
+      forbiddenFingerprint: options.forbiddenFingerprint ?? null,
       expectedBootNonce: options.expectedBootNonce ?? null,
       launchStartedAt: options.launchStartedAt ?? null,
       waitTimeoutMs: options.waitTimeoutMs ?? 0,
     })
   }
 
-  async _waitForWebInstanceReady(instanceId, { healthTimeoutMs = 8000, ignoreTaskId = null, preStartPluginUpdate = null, startMeta = {} } = {}) {
+  /**
+   * Independently read the ACTUAL installed DSH version on disk without trusting registry metadata (R3-01 / R3-02 / R3-07).
+   */
+  async _readActualDshVersion(installation) {
+    if (!installation || typeof installation !== 'object') return null
+    if (typeof this.platform?.readInstalledDshVersion === 'function') {
+      const ver = await this.platform.readInstalledDshVersion(installation)
+      return typeof ver === 'string' && ver.trim() && ver.trim() !== 'unknown' ? ver.trim() : null
+    }
+    if (installation.kind === 'web-cli' && installation.installDir) {
+      const pkg = await readJsonSafe(join(installation.installDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+      if (pkg.exists && !pkg.error && typeof pkg.value?.version === 'string' && pkg.value.version.trim() && pkg.value.version.trim() !== 'unknown') {
+        return pkg.value.version.trim()
+      }
+      return null
+    }
+    if (installation.kind === 'desktop' && typeof this.platform?.detectExistingInstallations === 'function') {
+      const detected = (await this.platform.detectExistingInstallations()).find(item => item.kind === 'desktop')
+      if (detected && typeof detected.version === 'string' && detected.version.trim() && detected.version.trim() !== 'unknown') {
+        return detected.version.trim()
+      }
+    }
+    return null
+  }
+
+  /**
+   * Unified bounded startup readiness waiter for BOTH Web and Desktop instances (R3-01).
+   * Only polls during an active start/upgrade/rollback operation (zero resident daemon).
+   * Rejects crashed/stopped/starting/unknown/degraded states and verifies actual Desktop disk version.
+   */
+  async _waitForInstanceReady(instanceId, {
+    mode = 'web',
+    installation = null,
+    expectedVersion = null,
+    healthTimeoutMs = 8000,
+    ignoreTaskId = null,
+    preStartPluginUpdate = null,
+    startMeta = {},
+  } = {}) {
     let liveStatus = await this.getStatus(instanceId, { ignoreTaskId })
     const deadline = Date.now() + healthTimeoutMs
     while (true) {
-      const effHealth = liveStatus?.status?.underlyingHealthState ?? liveStatus?.status?.healthState
+      const effHealth = liveStatus?.status?.underlyingHealthState ?? liveStatus?.status?.healthState ?? 'unknown'
       const procState = liveStatus?.status?.processState
-      if (effHealth === 'healthy') {
-        return { ok: true, liveStatus }
-      }
-      if (procState === 'stopped' || procState === 'service_failed' || effHealth === 'start_failed') {
+      const hardFailed = (
+        procState === 'stopped'
+        || procState === 'service_failed'
+        || effHealth === 'start_failed'
+        || effHealth === 'crashed'
+        || effHealth === 'stopped'
+        || effHealth === 'failed'
+      )
+      if (hardFailed) {
         await this.store.appendEvent({
           level: 'error',
           category: 'lifecycle',
@@ -769,7 +948,7 @@ export class GatewayManager {
           response: {
             ok: false,
             code: 'START_FAILED',
-            message: `Instance "${instanceId}" exited during startup: ${liveStatus?.status?.reason ?? 'process stopped'}.`,
+            message: `Instance "${instanceId}" failed during startup (${effHealth}): ${liveStatus?.status?.reason ?? 'process stopped'}.`,
             instanceId,
             pid: startMeta.pid ?? null,
             managedBy: startMeta.managedBy ?? null,
@@ -778,6 +957,64 @@ export class GatewayManager {
             status: liveStatus?.status ?? null,
           },
         }
+      }
+      const ownershipOk = !procState || procState === 'running' || procState === 'service_active'
+      if (effHealth === 'healthy' && ownershipOk) {
+        const effectiveInstl = installation ?? liveStatus?.installation ?? null
+        const concreteExpected = expectedVersion && expectedVersion !== 'unknown' && expectedVersion !== 'latest' && expectedVersion !== 'next'
+          ? expectedVersion
+          : null
+        if (mode === 'desktop' && concreteExpected) {
+          const actualDiskVer = await this._readActualDshVersion(effectiveInstl)
+          if (!actualDiskVer) {
+            return {
+              ok: false,
+              response: {
+                ok: false,
+                code: 'VERSION_UNVERIFIED',
+                message: `Desktop instance "${instanceId}" process appeared healthy, but actual installed version on disk could not be verified (expected ${concreteExpected}).`,
+                instanceId,
+                pid: startMeta.pid ?? null,
+                managedBy: startMeta.managedBy ?? null,
+                ...(preStartPluginUpdate ? { preStartPluginUpdate } : {}),
+                status: liveStatus?.status ?? null,
+              },
+            }
+          }
+          if (actualDiskVer !== concreteExpected) {
+            return {
+              ok: false,
+              response: {
+                ok: false,
+                code: 'VERSION_MISMATCH',
+                message: `Desktop instance "${instanceId}" actual version on disk (${actualDiskVer}) does not match expected target (${concreteExpected}).`,
+                instanceId,
+                pid: startMeta.pid ?? null,
+                managedBy: startMeta.managedBy ?? null,
+                ...(preStartPluginUpdate ? { preStartPluginUpdate } : {}),
+                status: liveStatus?.status ?? null,
+              },
+            }
+          }
+        } else if (mode === 'web' && concreteExpected && effectiveInstl) {
+          const actualDiskVer = await this._readActualDshVersion(effectiveInstl)
+          if (actualDiskVer && actualDiskVer !== concreteExpected) {
+            return {
+              ok: false,
+              response: {
+                ok: false,
+                code: 'VERSION_MISMATCH',
+                message: `Web instance "${instanceId}" actual version on disk (${actualDiskVer}) does not match expected target (${concreteExpected}).`,
+                instanceId,
+                pid: startMeta.pid ?? null,
+                managedBy: startMeta.managedBy ?? null,
+                ...(preStartPluginUpdate ? { preStartPluginUpdate } : {}),
+                status: liveStatus?.status ?? null,
+              },
+            }
+          }
+        }
+        return { ok: true, liveStatus }
       }
       if (Date.now() >= deadline) {
         await this.store.appendEvent({
@@ -802,9 +1039,128 @@ export class GatewayManager {
           },
         }
       }
-      await new Promise(resolveWait => setTimeout(resolveWait, 200))
+      await new Promise(resolveWait => setTimeout(resolveWait, Math.min(200, Math.max(25, deadline - Date.now()))))
       liveStatus = await this.getStatus(instanceId, { ignoreTaskId })
     }
+  }
+
+  async _waitForWebInstanceReady(instanceId, opts = {}) {
+    return this._waitForInstanceReady(instanceId, { mode: 'web', ...opts })
+  }
+
+  /**
+   * Shared strict previous-program restoration helper used by BOTH online upgrade rollback
+   * and stopped first-start recovery (R3-02).
+   * 1. Ensures broken process is actually stopped.
+   * 2. Reinstalls fixed old artifact A (`web-cli` OR `desktop`).
+   * 3. Independently verifies actual on-disk version === `prevVersion` (NEVER trusts registry!).
+   * Throws on any inability to restore or verify so callers preserve the scene and NEVER forge registry or recovery success.
+   */
+  async _restorePreviousDshProgram({
+    instance,
+    installation,
+    profile = null,
+    prevVersion,
+    prevPaths,
+    registry = undefined,
+    channel = undefined,
+    previousArtifactInfo = null,
+    ignoreTaskId = null,
+  }) {
+    // 1. Confirm broken process is actually stopped before restoring previous binary
+    const liveBroken = await this._inspectInstanceLive(instance, installation, profile)
+    if (liveBroken.running) {
+      const probeB = await this.getStatus(instance.id, { ignoreTaskId }).catch(() => null)
+      if (typeof this.platform?.stopInstance === 'function') {
+        await this.platform.stopInstance(instance, probeB, { dryRun: false }).catch(() => {})
+      }
+      const afterStop = await this._inspectInstanceLive(instance, installation, profile)
+      if (afterStop.running) {
+        throw makeError(
+          'ROLLBACK_STOP_FAILED',
+          `Cannot restore previous DSH version ${prevVersion}: faulty instance "${instance.id}" is still running after stop attempt.`,
+        )
+      }
+    }
+
+    if (!prevVersion || prevVersion === 'unknown' || prevVersion === 'latest' || prevVersion === 'next') {
+      throw makeError(
+        'ROLLBACK_ARTIFACT_UNAVAILABLE',
+        `Cannot automatically restore previous DSH program for "${instance.id}": concrete previous version is unknown; manual recovery required.`,
+      )
+    }
+
+    const effectivePaths = prevPaths ?? {
+      installDir: installation.installDir,
+      executablePath: installation.executablePath,
+      cliPath: installation.cliPath,
+    }
+
+    if (installation.kind === 'web-cli') {
+      const rbInstall = await this.platform.installDshWeb({
+        installDir: effectivePaths.installDir,
+        version: prevVersion,
+        registry,
+        dryRun: false,
+        fetchImpl: this.fetchImpl,
+      })
+      if (!rbInstall?.ok) {
+        throw makeError(
+          'ROLLBACK_INSTALL_FAILED',
+          `Failed to reinstall previous DSH version ${prevVersion}: ${rbInstall?.message ?? 'install failed'}. Manual recovery: run "xiaoxing dsh set-version --instance ${instance.id} --version ${prevVersion}".`,
+        )
+      }
+      const diskVer = await this._readActualDshVersion({ ...installation, ...effectivePaths })
+      if (diskVer && diskVer !== prevVersion) {
+        throw makeError(
+          'ROLLBACK_VERSION_MISMATCH',
+          `Reinstalled Web CLI reported success, but actual on-disk version is ${diskVer} instead of ${prevVersion}; scene preserved.`,
+        )
+      }
+      return { ok: true, kind: 'web-cli', version: prevVersion, installResult: rbInstall }
+    }
+
+    if (installation.kind === 'desktop') {
+      if (typeof this.platform?.installDshDesktop !== 'function') {
+        throw makeError(
+          'ROLLBACK_UNSUPPORTED',
+          `Platform adapter cannot reinstall Desktop version ${prevVersion}; manual recovery required and scene preserved.`,
+        )
+      }
+      const rbInstall = await this.platform.installDshDesktop({
+        downloadDir: join(this.store.stateDir, 'downloads'),
+        version: prevVersion,
+        channel: channel || installation.channel || 'stable',
+        artifactInfo: previousArtifactInfo ?? null,
+        dryRun: false,
+      })
+      if (!rbInstall?.ok) {
+        throw makeError(
+          'ROLLBACK_INSTALL_FAILED',
+          `Failed to restore Desktop version ${prevVersion}: ${rbInstall?.message ?? rbInstall?.code ?? 'installer unavailable or failed'}. Scene preserved for manual recovery.`,
+        )
+      }
+      // Independently verify ACTUAL Desktop version on disk (NEVER trust registry or installer exit code alone!)
+      const diskVer = await this._readActualDshVersion({ ...installation, ...effectivePaths })
+      if (!diskVer) {
+        throw makeError(
+          'ROLLBACK_VERSION_UNVERIFIED',
+          `Desktop rollback installer completed, but actual installed version on disk could not be verified (expected ${prevVersion}); refusing to forge recovery success.`,
+        )
+      }
+      if (diskVer !== prevVersion) {
+        throw makeError(
+          'ROLLBACK_VERSION_MISMATCH',
+          `Desktop rollback expected ${prevVersion} on disk, but independent inspection found ${diskVer}; refusing to forge registry or recovery success.`,
+        )
+      }
+      return { ok: true, kind: 'desktop', version: diskVer, installResult: rbInstall }
+    }
+
+    throw makeError(
+      'ROLLBACK_UNSUPPORTED',
+      `Automatic program rollback is not supported for installation kind "${installation.kind}"; manual recovery required.`,
+    )
   }
 
   /**
@@ -847,42 +1203,26 @@ export class GatewayManager {
       inCurrentHostProcess,
     })
 
-    // Persist lastHealthyAt and commit current version to healthyVersions whenever runtime health is genuinely verified.
+    // R3-07: Passive status observation ONLY updates `lastHealthyAt` for this instance.
+    // NEVER promote unverified registry `installation.version` into `healthyVersions` or clear `pendingVerification`
+    // from an ordinary `getStatus()` call (an older A process or shared-installation sibling may be what is healthy!).
     const effectiveHealth = status.underlyingHealthState ?? status.healthState
     if (effectiveHealth === 'healthy') {
       const prevTs = instance.runtimeMeta?.lastHealthyAt ? Date.parse(instance.runtimeMeta.lastHealthyAt) : 0
       const nowMs = Date.now()
-      const needsHealthyVer = Boolean(
-        installation
-        && installation.version
-        && installation.version !== 'unknown'
-        && (
-          !Array.isArray(installation.healthyVersions)
-          || !installation.healthyVersions.includes(installation.version)
-          || installation.pendingVerification?.targetVersion === installation.version
-        ),
-      )
-      if (!prevTs || (nowMs - prevTs) >= 15_000 || needsHealthyVer) {
+      if (!prevTs || (nowMs - prevTs) >= 15_000) {
         const nowIso = new Date(nowMs).toISOString()
         instance.runtimeMeta = { ...instance.runtimeMeta, lastHealthyAt: nowIso }
         try {
-          if (installation && installation.version && installation.version !== 'unknown') {
-            await this._commitHealthyVersion(installation.id, installation.version, {
-              instanceId: instance.id,
-              lastHealthyAt: nowIso,
-              clearPending: true,
-            })
-          } else {
-            await this.store.mutateRegistry(reg => {
-              if (reg.instances[instance.id]) {
-                reg.instances[instance.id].runtimeMeta = {
-                  ...reg.instances[instance.id].runtimeMeta,
-                  lastHealthyAt: nowIso,
-                }
+          await this.store.mutateRegistry(reg => {
+            if (reg.instances[instance.id]) {
+              reg.instances[instance.id].runtimeMeta = {
+                ...reg.instances[instance.id].runtimeMeta,
+                lastHealthyAt: nowIso,
               }
-              return reg
-            })
-          }
+            }
+            return reg
+          })
         } catch {}
       }
     }
@@ -1008,8 +1348,11 @@ export class GatewayManager {
           if (typeof startRes.managedBy === 'string') row.runtimeMeta.lastManagedBy = startRes.managedBy
           return reg2
         })
-        if (waitForHealthy && curInst.mode === 'web') {
-          const ready = await this._waitForWebInstanceReady(curInst.id, {
+        if (waitForHealthy || pending) {
+          const ready = await this._waitForInstanceReady(curInst.id, {
+            mode: curInst.mode,
+            installation: curInstl,
+            expectedVersion: curInstl?.version ?? null,
             healthTimeoutMs,
             ignoreTaskId,
             preStartPluginUpdate,
@@ -1020,8 +1363,6 @@ export class GatewayManager {
           } else {
             liveStatus = ready.liveStatus
           }
-        } else if (curInst.mode === 'desktop') {
-          liveStatus = await this.getStatus(curInst.id, { ignoreTaskId })
         }
       } else if (!dryRun && !startRes.ok) {
         startFailureResponse = {
@@ -1144,30 +1485,24 @@ export class GatewayManager {
     })
 
     try {
-      // 1. Stop any lingering process of broken version B
-      const probeB = await this.getStatus(curInst.id, { ignoreTaskId }).catch(() => null)
-      if (probeB?.status?.verifiedPid || probeB?.serviceStatus?.active) {
-        await this.platform.stopInstance(curInst, probeB, { dryRun: false }).catch(() => {})
-      }
-
-      // 2. Restore previous DSH program artifact A
+      // 1 & 2. Confirm broken B is stopped, restore fixed old program A (Web OR Desktop), and verify actual disk version === A!
+      //        If restoration or disk verification fails, throws BEFORE touching registry so broken state is never forged as A!
       const prevPaths = pending.previousPaths ?? {
         installDir: curInstl.installDir,
         executablePath: curInstl.executablePath,
         cliPath: curInstl.cliPath,
       }
-      if (curInstl.kind === 'web-cli') {
-        const rbInstall = await this.platform.installDshWeb({
-          installDir: prevPaths.installDir,
-          version: prevVersion,
-          registry: pending.registry ?? undefined,
-          dryRun: false,
-          fetchImpl: this.fetchImpl,
-        })
-        if (!rbInstall?.ok) {
-          throw makeError('ROLLBACK_INSTALL_FAILED', rbInstall?.message ?? `Failed to reinstall DSH ${prevVersion}`)
-        }
-      }
+      await this._restorePreviousDshProgram({
+        instance: curInst,
+        installation: curInstl,
+        profile: curProf,
+        prevVersion,
+        prevPaths,
+        registry: pending.registry ?? undefined,
+        channel: pending.channel ?? curInstl.channel,
+        previousArtifactInfo: pending.previousArtifactInfo ?? null,
+        ignoreTaskId,
+      })
 
       // 3. Restore scoped profile configuration snapshot BEFORE starting old version A (never touches user data!)
       if (pending.snapshotId) {
@@ -1216,20 +1551,19 @@ export class GatewayManager {
         if (typeof rbStart.managedBy === 'string') row.runtimeMeta.lastManagedBy = rbStart.managedBy
         return reg
       })
-      let rbLiveStatus = null
-      if (curInst.mode === 'web') {
-        const rbReady = await this._waitForWebInstanceReady(curInst.id, {
-          healthTimeoutMs,
-          ignoreTaskId,
-          startMeta: rbStart,
-        })
-        if (!rbReady.ok) {
-          throw makeError('ROLLBACK_VERIFY_FAILED', rbReady.response?.message ?? `Restored DSH ${prevVersion} did not become healthy.`)
-        }
-        rbLiveStatus = rbReady.liveStatus
-      } else {
-        rbLiveStatus = await this.getStatus(curInst.id, { ignoreTaskId })
+      // 6. Verify restored A reaches genuine healthy readiness & matches actual version on disk for BOTH Web and Desktop!
+      const rbReady = await this._waitForInstanceReady(curInst.id, {
+        mode: curInst.mode,
+        installation: freshA.installation,
+        expectedVersion: prevVersion,
+        healthTimeoutMs,
+        ignoreTaskId,
+        startMeta: rbStart,
+      })
+      if (!rbReady.ok) {
+        throw makeError('ROLLBACK_VERIFY_FAILED', rbReady.response?.message ?? `Restored DSH ${prevVersion} did not become healthy.`)
       }
+      const rbLiveStatus = rbReady.liveStatus
       await this.store.appendEvent({
         level: 'warn',
         category: 'lifecycle',
@@ -1982,6 +2316,27 @@ export class GatewayManager {
                 }
               }
             }
+          } else if (installation.kind === 'desktop') {
+            if (currentInstl?.executablePath) {
+              const exeOk = await this.platform.checkExecutableExists(currentInstl.executablePath)
+              if (!exeOk) {
+                return { ok: false, message: `Installed DSH Desktop executable missing after ${operation}: ${currentInstl.executablePath}` }
+              }
+            }
+            const concreteTarget = targetVer && targetVer !== 'unknown' && targetVer !== 'latest' && targetVer !== 'next' ? targetVer : null
+            const actualDiskVer = await this._readActualDshVersion(currentInstl)
+            if (!actualDiskVer) {
+              return {
+                ok: false,
+                message: `Cannot verify actual Desktop version on disk after ${operation} (expected ${targetVer ?? 'concrete version'}).`,
+              }
+            }
+            if (concreteTarget && actualDiskVer !== concreteTarget) {
+              return {
+                ok: false,
+                message: `On-disk Desktop version mismatch after ${operation}: expected ${concreteTarget}, found ${actualDiskVer}.`,
+              }
+            }
           }
           if (!shouldRunAfter) {
             // Preserve stopped state: do not force-start; persist pendingVerification checkpoint & defer healthyVersions promotion until first verified start!
@@ -1994,6 +2349,7 @@ export class GatewayManager {
                   previousVersion: prevVersion,
                   previousPaths: prevPaths,
                   previousHealthyVersions: [...prevHealthyVersions],
+                  channel: effectiveChannel,
                   snapshotId: tx.snapshotId ?? null,
                   registry: registry ?? null,
                   instanceId: instance.id,
@@ -2018,7 +2374,7 @@ export class GatewayManager {
             skipPluginAutoUpdate: true,
           })
           const effHealth = startCheck?.status?.underlyingHealthState ?? startCheck?.status?.healthState
-          if (!startCheck?.ok || (instance.mode === 'web' && effHealth !== 'healthy')) {
+          if (!startCheck?.ok || effHealth !== 'healthy') {
             return {
               ok: false,
               message: `Post-${operation} runtime health verification failed for DSH ${targetVer}: ${startCheck?.message ?? startCheck?.status?.reason ?? effHealth ?? 'unhealthy'}`,
@@ -2032,7 +2388,7 @@ export class GatewayManager {
         // Only commit new version into healthyVersions AFTER verification passes (unified rule, R2-05)!
         const verifiedVer = applyResult?.version
         if (verifiedVer && verifiedVer !== 'unknown' && applyResult?.verificationState !== 'installed_pending_first_start') {
-          await this._commitHealthyVersion(installation.id, verifiedVer, { clearPending: true })
+          await this._commitHealthyVersion(installation.id, verifiedVer, { instanceId: instance.id, clearPending: true })
         }
         return { ok: true, message: `Verified DSH ${verifiedVer}` }
       },
@@ -2040,24 +2396,18 @@ export class GatewayManager {
       // Phase 1 (before scoped config snapshot restore): stop broken version -> restore old program -> restore registry metadata
       onRollbackBeforeSnapshot: async () => {
         if (operation === 'uninstall') return
-        // Stop any unhealthy process launched during failed verification before restoring previous binary.
         if (!applyHook && appliedMutation) {
-          await this.stopInstance(instance.id, { dryRun: false, maintenance: true }).catch(() => {})
-        }
-        if (!applyHook && appliedMutation && installation.kind === 'web-cli' && prevVersion && prevVersion !== 'unknown') {
-          const rbInstall = await this.platform.installDshWeb({
-            installDir: prevPaths.installDir,
-            version: prevVersion,
+          // R3-02: Confirm broken process stopped, reinstall fixed old program A (Web OR Desktop),
+          // and independently verify disk version === A BEFORE mutating registry!
+          await this._restorePreviousDshProgram({
+            instance,
+            installation,
+            profile,
+            prevVersion,
+            prevPaths,
             registry,
-            dryRun: false,
-            fetchImpl: this.fetchImpl,
+            channel: effectiveChannel,
           })
-          if (!rbInstall?.ok) {
-            throw makeError(
-              'ROLLBACK_INSTALL_FAILED',
-              `Failed to reinstall previous DSH version ${prevVersion}: ${rbInstall?.message ?? 'install failed'}. Manual recovery: run "xiaoxing dsh set-version --instance ${instance.id} --version ${prevVersion}".`,
-            )
-          }
         }
         await this.store.mutateRegistry(reg => {
           const instl = reg.installations[installation.id]
@@ -2093,7 +2443,7 @@ export class GatewayManager {
             skipPluginAutoUpdate: true,
           })
           const effHealth = rbStart?.status?.underlyingHealthState ?? rbStart?.status?.healthState
-          if (!rbStart?.ok || (instance.mode === 'web' && effHealth !== 'healthy')) {
+          if (!rbStart?.ok || effHealth !== 'healthy') {
             throw makeError(
               'ROLLBACK_VERIFY_FAILED',
               `Restored DSH ${prevVersion}, but health verification failed: ${rbStart?.message ?? rbStart?.status?.reason ?? effHealth ?? 'unhealthy'}. Scene preserved for manual inspection.`,
@@ -2538,7 +2888,8 @@ export class GatewayManager {
   // --- Xiaoxing Suite Plugin Operations (Strictly `@xiaoxing/*` via official DSH CLI) ---
 
   async _readInstalledPluginArtifact(profileDir, packageName, spec) {
-    const pkgPath = join(profileDir, 'node_modules', ...packageName.split('/'), 'package.json')
+    const modDir = join(profileDir, 'node_modules', ...packageName.split('/'))
+    const pkgPath = join(modDir, 'package.json')
     const pkgRead = await readJsonSafe(pkgPath)
     const version = pkgRead.exists && !pkgRead.error && typeof pkgRead.value?.version === 'string'
       ? pkgRead.value.version
@@ -2547,30 +2898,35 @@ export class GatewayManager {
       ? pkgRead.value.engines.dsh
       : null
     const { sha, artifactKey } = normalizePluginArtifactKey(spec)
-    return { spec, version, enginesDsh, sha, artifactKey }
+    const fp = await computePackageContentFingerprint(modDir)
+    return { spec, version, enginesDsh, sha, artifactKey, fingerprint: fp.ok ? fp.fingerprint : null }
   }
 
   /**
-   * Find the most recent runtime-verified plugin artifact eligible for rollback/recovery (R2-01 & R2-04).
-   * Strictly skips `failed` and unverified `pending_verification` entries, and verifies local paths still exist.
+   * Find the most recent runtime-verified plugin artifact eligible for rollback/recovery (R2-01, R2-04 & R3-06).
+   * Strictly skips `failed`, `pending_verification`, and `legacy_unverified` (old `verifiedAt`-only) entries,
+   * and verifies local paths still exist.
    */
   async getVerifiedPluginRecoveryPoint(instanceId, packageName, { excludeArtifactKeys = [] } = {}) {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: false })
     const meta = target.profile?.managedPlugins?.[packageName] ?? null
     if (!meta) return null
     const excluded = new Set(excludeArtifactKeys.filter(Boolean))
-    const history = Array.isArray(meta.history) ? [...meta.history] : []
+    const history = Array.isArray(meta.history)
+      ? meta.history.map(normalizePluginHistoryEntry).filter(Boolean)
+      : []
     if (meta.spec && history.length === 0) {
       const norm = normalizePluginArtifactKey(meta.spec, meta.sha)
-      history.push({
+      history.push(normalizePluginHistoryEntry({
         spec: meta.spec,
         version: meta.version ?? null,
         sha: norm.sha,
+        fingerprint: meta.fingerprint ?? null,
         artifactKey: meta.artifactKey ?? norm.artifactKey,
         status: meta.status,
         verifiedAt: meta.verifiedAt ?? null,
         installedAt: meta.installedAt ?? meta.updatedAt ?? null,
-      })
+      }))
     }
     for (let i = history.length - 1; i >= 0; i -= 1) {
       const entry = history[i]
@@ -2584,6 +2940,7 @@ export class GatewayManager {
         spec: entry.spec,
         version: entry.version ?? null,
         sha: norm.sha,
+        fingerprint: entry.fingerprint ?? null,
         artifactKey: key,
         verifiedAt: entry.verifiedAt ?? null,
       }
@@ -2593,9 +2950,9 @@ export class GatewayManager {
 
   /**
    * Persist explicit runtime verification state (`verified` | `failed` | `pending_verification`)
-   * for a plugin artifact without swallowing registry write failures (R2-04).
+   * for a plugin artifact without swallowing registry write failures (R2-04 & R3-06).
    */
-  async markPluginArtifactVerification(instanceId, packageName, { spec = null, sha = null, version = null, status, reason = null } = {}) {
+  async markPluginArtifactVerification(instanceId, packageName, { spec = null, sha = null, version = null, fingerprint = null, status, reason = null } = {}) {
     if (!isXiaoxingPackage(packageName)) {
       throw makeError('NON_XIAOXING_PLUGIN_FORBIDDEN', `Refusing to track non-Xiaoxing package "${packageName}".`)
     }
@@ -2605,6 +2962,11 @@ export class GatewayManager {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: false })
     const { profile } = target
     const nowIso = new Date().toISOString()
+    let resolvedFp = typeof fingerprint === 'string' && fingerprint.trim() ? fingerprint.trim().toLowerCase() : null
+    if (!resolvedFp && profile?.profileDir) {
+      const fpInfo = await computePackageContentFingerprint(join(profile.profileDir, 'node_modules', ...packageName.split('/')))
+      if (fpInfo.ok && fpInfo.fingerprint) resolvedFp = fpInfo.fingerprint
+    }
     let updatedEntry = null
     await this.store.mutateRegistry(reg => {
       const prof = reg.profiles[profile.id]
@@ -2615,7 +2977,22 @@ export class GatewayManager {
       const cur = prof.managedPlugins[packageName] && typeof prof.managedPlugins[packageName] === 'object'
         ? prof.managedPlugins[packageName]
         : { history: [] }
-      const history = Array.isArray(cur.history) ? [...cur.history] : []
+      const history = Array.isArray(cur.history)
+        ? cur.history.map(normalizePluginHistoryEntry).filter(Boolean)
+        : []
+      if (cur.spec && history.length === 0) {
+        const legacyNorm = normalizePluginArtifactKey(cur.spec, cur.sha)
+        history.push(normalizePluginHistoryEntry({
+          spec: cur.spec,
+          version: cur.version ?? null,
+          sha: legacyNorm.sha,
+          fingerprint: cur.fingerprint ?? null,
+          artifactKey: cur.artifactKey ?? legacyNorm.artifactKey,
+          status: cur.status,
+          verifiedAt: cur.verifiedAt ?? null,
+          installedAt: cur.installedAt ?? cur.updatedAt ?? null,
+        }))
+      }
       const targetSpec = spec ?? cur.spec ?? null
       const norm = normalizePluginArtifactKey(targetSpec, sha ?? cur.sha ?? null)
       const key = norm.artifactKey
@@ -2627,16 +3004,19 @@ export class GatewayManager {
         spec: targetSpec,
         version: version ?? cur.version ?? null,
         sha: norm.sha,
+        fingerprint: resolvedFp ?? cur.fingerprint ?? null,
         artifactKey: key,
         installedAt: nowIso,
       }
       existing.spec = targetSpec ?? existing.spec
       existing.version = version ?? existing.version ?? null
       existing.sha = norm.sha ?? existing.sha ?? null
+      if (resolvedFp) existing.fingerprint = resolvedFp
       existing.artifactKey = key
       existing.status = status
       if (status === 'verified') {
         existing.verifiedAt = nowIso
+        existing.verificationSource = 'runtime'
         existing.failedAt = null
         existing.failureReason = null
       } else if (status === 'failed') {
@@ -2660,8 +3040,10 @@ export class GatewayManager {
           spec: existing.spec,
           version: existing.version,
           sha: existing.sha,
+          fingerprint: existing.fingerprint ?? null,
           artifactKey: existing.artifactKey,
           status: existing.status,
+          ...(existing.verificationSource ? { verificationSource: existing.verificationSource } : {}),
           verifiedAt: existing.verifiedAt,
           failedAt: existing.failedAt,
           failureReason: existing.failureReason,
@@ -2697,18 +3079,21 @@ export class GatewayManager {
     const target = await this.resolveTargetInstance(instanceId, { requireExplicitWhenMultiple: true })
     const { instance, installation, profile } = target
     const prevPluginMeta = profile?.managedPlugins?.[packageName] ?? null
-    const prevHistory = Array.isArray(prevPluginMeta?.history) ? [...prevPluginMeta.history] : []
+    const prevHistory = Array.isArray(prevPluginMeta?.history)
+      ? prevPluginMeta.history.map(normalizePluginHistoryEntry).filter(Boolean)
+      : []
     if (prevPluginMeta?.spec && prevHistory.length === 0) {
       const legacyNorm = normalizePluginArtifactKey(prevPluginMeta.spec, prevPluginMeta.sha)
-      prevHistory.push({
+      prevHistory.push(normalizePluginHistoryEntry({
         spec: prevPluginMeta.spec,
         version: prevPluginMeta.version ?? null,
         sha: legacyNorm.sha,
+        fingerprint: prevPluginMeta.fingerprint ?? null,
         artifactKey: prevPluginMeta.artifactKey ?? legacyNorm.artifactKey,
-        status: prevPluginMeta.status ?? (prevPluginMeta.verifiedAt ? 'verified' : 'pending_verification'),
+        status: prevPluginMeta.status,
         verifiedAt: prevPluginMeta.verifiedAt ?? null,
         installedAt: prevPluginMeta.updatedAt ?? null,
-      })
+      }))
     }
 
     let resolvedSpec = spec ?? (version ? `${packageName}@${version}` : null)
@@ -2837,6 +3222,7 @@ export class GatewayManager {
             spec: meta.spec,
             version: meta.version,
             sha: meta.sha,
+            fingerprint: meta.fingerprint ?? null,
             artifactKey: meta.artifactKey,
             action,
             status: 'pending_verification',
@@ -2861,6 +3247,7 @@ export class GatewayManager {
               spec: meta.spec,
               version: meta.version,
               sha: meta.sha,
+              fingerprint: meta.fingerprint ?? null,
               artifactKey: meta.artifactKey,
               status: 'pending_verification',
               verifiedAt: null,

@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { runCliCommand } from '../deploy/core/cli.mjs'
 import { GatewayManager } from '../deploy/core/manager.mjs'
 import { createPlatformAdapter } from '../deploy/core/platform.mjs'
+import { computePackageContentFingerprint } from '../deploy/core/release.mjs'
 import { executeOneShotTask } from '../deploy/core/runner.mjs'
 import { XiaoxingCommandsService } from '../lib/commands/registry.js'
 import { SuitePluginCoordinator } from '../lib/host/plugin-suite.js'
@@ -131,6 +132,7 @@ test('[R2-02 & R2-08] Strict runtime verification rejects missing/corrupt files,
 
     // 2c. Correct specB on disk + host HTTP healthy, BUT NO boot receipt -> fails gatewayLoaded
     await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'web', dependencies: { '@xiaoxing/gateway': specB } }) + '\n')
+    await writeFile(join(gwModDir, 'package.json'), JSON.stringify({ name: '@xiaoxing/gateway', version: '0.1.0', gitHead: SHA_B }) + '\n')
     const evNoReceipt = await mgr.verifyGatewayRuntimeEvidence('web-ev', { expectedSpec: specB, expectedVersion: '0.1.0', expectedSha: SHA_B, launchStartedAt: launchAt })
     assert.equal(evNoReceipt.ok, false)
     assert.equal(evNoReceipt.checks.hostReady.ok, true)
@@ -186,6 +188,7 @@ test('[R2-02 & R2-08] Strict runtime verification rejects missing/corrupt files,
     assert.equal(evWrongNonce.checks.gatewayLoaded.ok, false)
 
     // 2e. Fresh receipt matching current PID, instance, profile, version, and SHA -> PASSES!
+    const fpValidB = await computePackageContentFingerprint(gwModDir)
     await writeBootReceipt(stateDir, 'web-ev', {
       schemaVersion: 1,
       instanceId: 'web-ev',
@@ -193,8 +196,9 @@ test('[R2-02 & R2-08] Strict runtime verification rejects missing/corrupt files,
       pid: process.pid,
       bootedAt: new Date().toISOString(),
       gatewayVersion: '0.1.0',
-      gatewaySpec: specB,
-      gatewaySha: SHA_B,
+      moduleDir: fpValidB.moduleDir,
+      moduleFingerprint: fpValidB.fingerprint,
+      moduleCommitSha: fpValidB.moduleCommitSha,
       gatewayLoaded: true,
     })
     const evValid = await mgr.verifyGatewayRuntimeEvidence('web-ev', { expectedSpec: specB, expectedVersion: '0.1.0', expectedSha: SHA_B, launchStartedAt: launchAt })
@@ -244,6 +248,7 @@ test('[R2-01] Gateway self-update auto-recovers verified artifact A when B fails
           return { ok: false, code: 'START_FAILED_IMMEDIATELY', message: 'Gateway B crashed during boot' }
         }
         runningPid = process.pid
+        const fp = await computePackageContentFingerprint(gwModDir)
         await writeBootReceipt(stateDir, 'web-main', {
           schemaVersion: 1,
           instanceId: 'web-main',
@@ -252,8 +257,9 @@ test('[R2-01] Gateway self-update auto-recovers verified artifact A when B fails
           bootedAt: new Date().toISOString(),
           bootNonce: opts.bootNonce ?? null,
           gatewayVersion: '0.1.0',
-          gatewaySpec: activeSpec,
-          gatewaySha: activeSpec.includes(SHA_A) ? SHA_A : SHA_B,
+          moduleDir: fp.moduleDir,
+          moduleFingerprint: fp.fingerprint,
+          moduleCommitSha: fp.moduleCommitSha,
           gatewayLoaded: true,
         })
         return { ok: true, pid: runningPid, bootNonce: opts.bootNonce ?? null, commandHint: '--profile web' }
@@ -265,8 +271,9 @@ test('[R2-01] Gateway self-update auto-recovers verified artifact A when B fails
           return { ok: false, exitCode: 1, message: 'simulated rollback A install failure' }
         }
         activeSpec = specArg
+        const sha = specArg.includes(SHA_A) ? SHA_A : (specArg.includes(SHA_B) ? SHA_B : SHA_C)
         await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({ name: 'web', dependencies: { '@xiaoxing/gateway': specArg } }) + '\n')
-        await writeFile(join(gwModDir, 'package.json'), JSON.stringify({ name: '@xiaoxing/gateway', version: '0.1.0' }) + '\n')
+        await writeFile(join(gwModDir, 'package.json'), JSON.stringify({ name: '@xiaoxing/gateway', version: '0.1.0', gitHead: sha }) + '\n')
         return { ok: true, exitCode: 0 }
       },
     })
@@ -386,7 +393,7 @@ test('[R2-01 & R2-08] Gateway self-update covers thrown restart, missing gateway
         }
         runningPid = process.pid
         if (!(activeSpec === specB && bBehavior === 'no_receipt')) {
-          const sha = activeSpec.includes(SHA_A) ? SHA_A : (activeSpec.includes(SHA_B) ? SHA_B : SHA_C)
+          const fp = await computePackageContentFingerprint(gwModDir)
           await writeBootReceipt(stateDir, 'web-main', {
             schemaVersion: 1,
             instanceId: 'web-main',
@@ -396,8 +403,9 @@ test('[R2-01 & R2-08] Gateway self-update covers thrown restart, missing gateway
             bootedAt: new Date().toISOString(),
             bootNonce: opts.bootNonce ?? null,
             gatewayVersion: '0.1.0',
-            gatewaySpec: activeSpec,
-            gatewaySha: sha,
+            moduleDir: fp.moduleDir,
+            moduleFingerprint: fp.fingerprint,
+            moduleCommitSha: fp.moduleCommitSha,
             gatewayLoaded: true,
           })
         }
@@ -406,8 +414,9 @@ test('[R2-01 & R2-08] Gateway self-update covers thrown restart, missing gateway
       async runDshPluginCli(_instl, prof, args) {
         cliCalls.push(args[1])
         activeSpec = args[1]
+        const sha = args[1].includes(SHA_A) ? SHA_A : (args[1].includes(SHA_B) ? SHA_B : SHA_C)
         await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({ name: 'web', dependencies: { '@xiaoxing/gateway': args[1] } }) + '\n')
-        await writeFile(join(gwModDir, 'package.json'), JSON.stringify({ name: '@xiaoxing/gateway', version: '0.1.0' }) + '\n')
+        await writeFile(join(gwModDir, 'package.json'), JSON.stringify({ name: '@xiaoxing/gateway', version: '0.1.0', gitHead: sha }) + '\n')
         return { ok: true, exitCode: 0 }
       },
     })

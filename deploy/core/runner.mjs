@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url'
 import { isPidAlive } from './fs-atomic.mjs'
 import { GatewayManager, verifyGatewayEvidence } from './manager.mjs'
 import { safeErrorMessage } from './redact.mjs'
-import { parseGitHubSpec } from './release.mjs'
+import { parseGitHubSpec, resolveGitHubTarballSpec } from './release.mjs'
 
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -132,25 +132,39 @@ export async function executeOneShotTask(options) {
           phase: existing.checkpoint.phase ?? 'pending',
           recoveryPoint: existing.checkpoint.recoveryPoint ?? null,
           previousRunningState: existing.checkpoint.previousRunningState ?? null,
+          targetSpec: existing.checkpoint.targetSpec ?? null,
+          targetVersion: existing.checkpoint.targetVersion ?? null,
+          targetSha: existing.checkpoint.targetSha ?? null,
           installApplied: Boolean(existing.checkpoint.installApplied),
           installedSpec: existing.checkpoint.installedSpec ?? null,
           installedVersion: existing.checkpoint.installedVersion ?? null,
           installedSha: existing.checkpoint.installedSha ?? null,
+          installedFingerprint: existing.checkpoint.installedFingerprint ?? null,
           recoveryAttempts: Number.isInteger(existing.checkpoint.recoveryAttempts) ? existing.checkpoint.recoveryAttempts : 0,
           maxRecoveryAttempts: Number.isInteger(existing.checkpoint.maxRecoveryAttempts) && existing.checkpoint.maxRecoveryAttempts > 0
             ? existing.checkpoint.maxRecoveryAttempts
             : 1,
+          reentryCount: Number.isInteger(existing.checkpoint.reentryCount) ? existing.checkpoint.reentryCount : 0,
+          maxReentries: Number.isInteger(existing.checkpoint.maxReentries) && existing.checkpoint.maxReentries > 0
+            ? existing.checkpoint.maxReentries
+            : 2,
         }
         : {
           phase: 'pending',
           recoveryPoint: null,
           previousRunningState: null,
+          targetSpec: null,
+          targetVersion: null,
+          targetSha: null,
           installApplied: false,
           installedSpec: null,
           installedVersion: null,
           installedSha: null,
+          installedFingerprint: null,
           recoveryAttempts: 0,
           maxRecoveryAttempts: 1,
+          reentryCount: 0,
+          maxReentries: 2,
         }
 
       const persistCheckpoint = async () => {
@@ -161,13 +175,15 @@ export async function executeOneShotTask(options) {
         })
       }
 
-      const runVerify = async ({ expectedSpec, expectedVersion, expectedSha, expectedBootNonce, launchStartedAt, postStatus }) => {
+      const runVerify = async ({ expectedSpec, expectedVersion, expectedSha, expectedFingerprint = null, forbiddenFingerprint = null, expectedBootNonce, launchStartedAt, postStatus }) => {
         if (typeof manager.verifyGatewayRuntimeEvidence === 'function') {
           return manager.verifyGatewayRuntimeEvidence(existing.instanceId, {
             postStatus,
             expectedSpec,
             expectedVersion,
             expectedSha,
+            expectedFingerprint,
+            forbiddenFingerprint,
             expectedBootNonce,
             launchStartedAt,
             ignoreTaskId: taskId,
@@ -183,13 +199,15 @@ export async function executeOneShotTask(options) {
           expectedSpec,
           expectedVersion,
           expectedSha,
+          expectedFingerprint,
+          forbiddenFingerprint,
           expectedBootNonce,
           launchStartedAt,
           waitTimeoutMs: effectiveVerifyTimeoutMs,
         })
       }
 
-      const runRestartAndVerify = async ({ expectedSpec, expectedVersion, expectedSha }) => {
+      const runRestartAndVerify = async ({ expectedSpec, expectedVersion, expectedSha, expectedFingerprint = null, forbiddenFingerprint = null }) => {
         const launchStartedAt = new Date().toISOString()
         let restartRes
         try {
@@ -225,14 +243,34 @@ export async function executeOneShotTask(options) {
             reason: `Post-restart status inspection failed: ${safeErrorMessage(statusErr)}`,
           }
         }
-        const verifyRes = await runVerify({
-          expectedSpec,
-          expectedVersion,
-          expectedSha,
-          expectedBootNonce: restartRes?.bootNonce ?? null,
-          launchStartedAt,
-          postStatus,
-        })
+        let verifyRes = null
+        try {
+          verifyRes = await runVerify({
+            expectedSpec,
+            expectedVersion,
+            expectedSha,
+            expectedFingerprint,
+            forbiddenFingerprint,
+            expectedBootNonce: restartRes?.bootNonce ?? null,
+            launchStartedAt,
+            postStatus,
+          })
+        } catch (verifyErr) {
+          const errText = safeErrorMessage(verifyErr)
+          return {
+            restartOk: true,
+            verifyOk: false,
+            restartRes,
+            postStatus,
+            verifyRes: {
+              ok: false,
+              threw: true,
+              code: verifyErr?.code ?? 'VERIFY_THREW',
+              message: errText,
+            },
+            reason: `Post-restart gateway runtime verification threw: ${errText}`,
+          }
+        }
         return {
           restartOk: true,
           verifyOk: Boolean(verifyRes?.ok),
@@ -243,18 +281,202 @@ export async function executeOneShotTask(options) {
         }
       }
 
-      // R2-01 Crash re-entry guard: if recovery was already attempted during an interrupted run, never loop infinitely!
-      if (isReentryAfterInterrupt && checkpoint.recoveryAttempts >= checkpoint.maxRecoveryAttempts) {
-        stages.recovery = stageResult('failed', 'Recovery attempt limit already exhausted during interrupted run; refusing infinite rollback loop.')
+      // Unified single-attempt recovery to verified artifact A (shared by R2-01, R3-03 & R3-05!)
+      const executeSingleAttemptRecovery = async ({ failureReason, failedSpec, failedSha, failedVersion, attempt = null, extra = {} }) => {
+        if (typeof manager.markPluginArtifactVerification === 'function' && (failedSpec || failedSha)) {
+          await manager.markPluginArtifactVerification(existing.instanceId, '@xiaoxing/gateway', {
+            spec: failedSpec,
+            sha: failedSha,
+            version: failedVersion,
+            status: 'failed',
+            reason: failureReason,
+          }).catch(() => {})
+        }
+
+        const rp = checkpoint.recoveryPoint
+        const failedKey = failedSha ? `sha:${String(failedSha).toLowerCase()}` : (failedSpec ? `spec:${failedSpec}` : null)
+        const rpKey = rp?.artifactKey ?? (rp?.sha ? `sha:${String(rp.sha).toLowerCase()}` : (rp?.spec ? `spec:${rp.spec}` : null))
+        const hasDistinctRecoveryPoint = Boolean(rp?.spec && (!failedKey || rpKey !== failedKey))
+
+        if (!hasDistinctRecoveryPoint) {
+          stages.recovery = stageResult('skipped', 'No verified prior gateway artifact recorded; manual intervention required.')
+          overallOk = false
+          verificationState = 'no_recovery_point'
+          outcome = 'no_recovery_point'
+          errorMessage = `Gateway ${pluginAction} failed (${failureReason}) and no verified recovery artifact exists; manual intervention required.`
+          resultExtra = {
+            action: pluginAction,
+            ...(attempt ? { restartResult: attempt.restartRes, postStatus: attempt.postStatus?.status ?? null, verification: attempt.verifyRes } : {}),
+            ...extra,
+            recovery: { ok: false, reason: 'no_recovery_point' },
+          }
+          return
+        }
+        if (checkpoint.recoveryAttempts >= checkpoint.maxRecoveryAttempts) {
+          stages.recovery = stageResult('failed', `Automatic recovery limit (${checkpoint.maxRecoveryAttempts}) reached.`)
+          overallOk = false
+          verificationState = 'failed_recovery'
+          outcome = 'recovery_failed'
+          errorMessage = `Gateway ${pluginAction} failed (${failureReason}) and automatic recovery attempt limit was reached; scene preserved.`
+          resultExtra = {
+            action: pluginAction,
+            ...(attempt ? { restartResult: attempt.restartRes, verification: attempt.verifyRes } : {}),
+            ...extra,
+            recovery: { ok: false, artifact: rp, error: 'recovery_limit_reached' },
+          }
+          return
+        }
+
+        // Fixed single-attempt recovery to verified artifact A (no SHA refresh, no pre-start auto-update!)
+        checkpoint.recoveryAttempts += 1
+        checkpoint.phase = 'recovering'
+        await persistCheckpoint()
+
+        let rbInstallRes
+        try {
+          rbInstallRes = await manager.manageXiaoxingPlugin({
+            action: 'rollback',
+            packageName: '@xiaoxing/gateway',
+            spec: rp.spec,
+            instanceId: existing.instanceId,
+            allowRefreshPinned: false,
+            dryRun: false,
+          })
+        } catch (rbInstallErr) {
+          rbInstallRes = { ok: false, code: rbInstallErr?.code ?? 'ROLLBACK_INSTALL_THREW', message: safeErrorMessage(rbInstallErr) }
+        }
+
+        let recoveryOk = false
+        let recoveryError = null
+        let rbVerifyRes = null
+        let rbPostStatus = null
+
+        if (!rbInstallRes?.ok) {
+          recoveryError = `Failed to reinstall previous verified artifact (${rp.spec}): ${rbInstallRes?.message ?? 'unknown error'}`
+        } else if (checkpoint.previousRunningState?.wasRunning !== false || checkpoint.previousRunningState?.desiredState === 'running') {
+          const rbAttempt = await runRestartAndVerify({
+            expectedSpec: rp.spec,
+            expectedVersion: rp.version ?? null,
+            expectedSha: rp.sha ?? null,
+            expectedFingerprint: rp.fingerprint ?? null,
+          })
+          rbVerifyRes = rbAttempt.verifyRes
+          rbPostStatus = rbAttempt.postStatus
+          if (rbAttempt.restartOk && rbAttempt.verifyOk) {
+            recoveryOk = true
+            if (typeof manager.markPluginArtifactVerification === 'function') {
+              await manager.markPluginArtifactVerification(existing.instanceId, '@xiaoxing/gateway', {
+                spec: rp.spec,
+                sha: rp.sha,
+                version: rbAttempt.verifyRes?.checks?.artifactIdentity?.installedVersion ?? rp.version ?? null,
+                fingerprint: rbAttempt.verifyRes?.checks?.artifactIdentity?.fingerprint ?? rp.fingerprint ?? null,
+                status: 'verified',
+              }).catch(() => {})
+            }
+          } else {
+            recoveryError = `Restored artifact (${rp.spec}) failed post-recovery verification: ${rbAttempt.reason}`
+          }
+        } else {
+          if (typeof manager.stopInstance === 'function') {
+            await manager.stopInstance(existing.instanceId, { dryRun: false, maintenance: true }).catch(() => {})
+          }
+          const diskStatus = await manager.getStatus(existing.instanceId, { ignoreTaskId: taskId }).catch(() => null)
+          let diskCheck = null
+          try {
+            diskCheck = await verifyGatewayEvidence({
+              stateDir: manager.store?.stateDir ?? stateDir ?? null,
+              instanceId: existing.instanceId,
+              profile: diskStatus?.profile ?? null,
+              postStatus: diskStatus,
+              expectedSpec: rp.spec,
+              expectedVersion: rp.version ?? null,
+              expectedSha: rp.sha ?? null,
+              expectedFingerprint: rp.fingerprint ?? null,
+            })
+          } catch (diskVerifyErr) {
+            diskCheck = {
+              ok: false,
+              threw: true,
+              checks: { installRecord: { ok: false }, artifactIdentity: { ok: false } },
+              message: safeErrorMessage(diskVerifyErr),
+            }
+          }
+          rbVerifyRes = diskCheck
+          if (diskCheck?.checks?.installRecord?.ok && diskCheck?.checks?.artifactIdentity?.ok) {
+            recoveryOk = true
+            if (typeof manager.markPluginArtifactVerification === 'function') {
+              await manager.markPluginArtifactVerification(existing.instanceId, '@xiaoxing/gateway', {
+                spec: rp.spec,
+                sha: rp.sha,
+                version: diskCheck.checks.artifactIdentity.installedVersion ?? rp.version ?? null,
+                fingerprint: diskCheck.checks.artifactIdentity.fingerprint ?? rp.fingerprint ?? null,
+                status: 'verified',
+              }).catch(() => {})
+            }
+          } else {
+            recoveryError = `Restored stopped artifact (${rp.spec}) failed on-disk identity verification.`
+          }
+        }
+
+        // CRITICAL (R2-01 / R3-03): Even when recovery to A succeeds, original update task MUST settle as failed!
+        overallOk = false
+        if (recoveryOk) {
+          verificationState = 'rolled_back'
+          outcome = 'rolled_back_recovered'
+          stages.recovery = stageResult(
+            'ok',
+            `Automatically restored and verified previous gateway artifact (${rp.sha ? rp.sha.slice(0, 8) : rp.spec}).`,
+            { artifact: rp, verification: rbVerifyRes },
+          )
+          errorMessage = `Gateway ${pluginAction} failed (${failureReason}); automatically rolled back and verified previous artifact.`
+        } else {
+          verificationState = 'failed_recovery'
+          outcome = 'recovery_failed'
+          stages.recovery = stageResult('failed', recoveryError, { targetArtifact: rp, verification: rbVerifyRes })
+          errorMessage = `Gateway ${pluginAction} failed (${failureReason}) and automatic recovery to previous artifact also failed (${recoveryError}); scene preserved for manual inspection.`
+        }
+        resultExtra = {
+          action: pluginAction,
+          ...(attempt ? { restartResult: attempt.restartRes, verification: attempt.verifyRes } : {}),
+          postStatus: rbPostStatus?.status ?? attempt?.postStatus?.status ?? null,
+          ...extra,
+          recovery: {
+            ok: recoveryOk,
+            artifact: rp,
+            verification: rbVerifyRes,
+            ...(recoveryOk ? {} : { error: recoveryError }),
+          },
+        }
+      }
+
+      if (isReentryAfterInterrupt) {
+        checkpoint.reentryCount += 1
+        await persistCheckpoint()
+      }
+
+      // R2-01 & R3-05 Crash re-entry guards: cap reentry count and never loop interrupted recovery!
+      if (
+        isReentryAfterInterrupt
+        && (
+          checkpoint.phase === 'recovering'
+          || checkpoint.recoveryAttempts >= checkpoint.maxRecoveryAttempts
+          || checkpoint.reentryCount > checkpoint.maxReentries
+        )
+      ) {
+        const capReason = checkpoint.reentryCount > checkpoint.maxReentries
+          ? `Task re-entry limit (${checkpoint.maxReentries}) exceeded; refusing repeated retries.`
+          : 'Recovery attempt was interrupted or attempt limit was exhausted; refusing infinite rollback loop.'
+        stages.recovery = stageResult('failed', capReason)
         overallOk = false
         verificationState = 'failed_recovery'
         outcome = 'recovery_failed'
-        errorMessage = 'Previous recovery attempt was interrupted and attempt limit was reached; scene preserved for manual inspection.'
+        errorMessage = `${capReason} Scene preserved for manual inspection.`
         resultExtra = { action: pluginAction, checkpoint }
       } else {
         let installRes = null
+        let abortedDueToAmbiguousDisk = false
         if (!checkpoint.installApplied) {
-          // R2-01: Persist verified recovery artifact A & original running state BEFORE mutating @xiaoxing/gateway!
+          // R2-01 & R3-05: Pre-resolve fixed target + persist verified recovery artifact A & original running state BEFORE mutating!
           if (!dryRun && checkpoint.phase === 'pending') {
             if (typeof manager.getVerifiedPluginRecoveryPoint === 'function') {
               try {
@@ -274,6 +496,7 @@ export async function executeOneShotTask(options) {
                     spec: idCheck.recordedSpec,
                     version: idCheck.installedVersion ?? null,
                     sha: idCheck.installedSha ?? null,
+                    fingerprint: idCheck.fingerprint ?? null,
                     artifactKey: idCheck.artifactKey,
                     verifiedAt: new Date().toISOString(),
                   }
@@ -282,6 +505,7 @@ export async function executeOneShotTask(options) {
                       spec: promoted.spec,
                       sha: promoted.sha,
                       version: promoted.version,
+                      fingerprint: promoted.fingerprint,
                       status: 'verified',
                     }).catch(() => {})
                   }
@@ -289,6 +513,23 @@ export async function executeOneShotTask(options) {
                 }
               } catch {}
             }
+            // R3-05: Resolve mutable branch specs to a FIXED immutable target BEFORE saving `installing`!
+            let fixedTargetSpec = existing.payload?.spec ?? null
+            let fixedTargetSha = fixedTargetSpec ? (parseGitHubSpec(fixedTargetSpec)?.pinnedSha?.toLowerCase() ?? null) : null
+            if (fixedTargetSpec && pluginAction === 'update' && !fixedTargetSha) {
+              try {
+                const resolvedTarget = await resolveGitHubTarballSpec(fixedTargetSpec, {
+                  fetchImpl: manager.fetchImpl ?? globalThis.fetch,
+                  resolveLatestSha: true,
+                  refreshPinned: false,
+                })
+                fixedTargetSpec = resolvedTarget.spec
+                fixedTargetSha = resolvedTarget.sha ?? null
+              } catch {}
+            }
+            checkpoint.targetSpec = fixedTargetSpec
+            checkpoint.targetSha = fixedTargetSha
+            checkpoint.targetVersion = existing.payload?.version ?? null
             try {
               const preStatus = await manager.getStatus(existing.instanceId, { ignoreTaskId: taskId })
               const procState = preStatus?.status?.processState
@@ -304,37 +545,133 @@ export async function executeOneShotTask(options) {
             await persistCheckpoint()
           }
 
-          try {
-            installRes = await manager.manageXiaoxingPlugin({
-              action: pluginAction,
-              packageName: '@xiaoxing/gateway',
-              spec: existing.payload?.spec,
-              version: existing.payload?.version,
-              manifestPath: existing.payload?.manifestPath,
-              offlineDir: existing.payload?.offlineDir,
-              instanceId: existing.instanceId,
-              allowRefreshPinned: false,
-              dryRun,
-            })
-          } catch (installErr) {
-            installRes = { ok: false, code: installErr?.code ?? 'PLUGIN_INSTALL_THREW', message: safeErrorMessage(installErr) }
+          // R3-05: On crash re-entry while `phase === 'installing'`, inspect ACTUAL disk state FIRST before deciding!
+          let shouldRunInstall = true
+          if (!dryRun && isReentryAfterInterrupt && checkpoint.phase === 'installing') {
+            const targetSpecCheck = checkpoint.targetSpec ?? existing.payload?.spec ?? null
+            const targetShaCheck = checkpoint.targetSha ?? (targetSpecCheck ? parseGitHubSpec(targetSpecCheck)?.pinnedSha?.toLowerCase() ?? null : null)
+            const targetVerCheck = checkpoint.targetVersion ?? existing.payload?.version ?? null
+            const rp = checkpoint.recoveryPoint
+            let diskProfile = null
+            try {
+              const st = await manager.getStatus(existing.instanceId, { ignoreTaskId: taskId })
+              diskProfile = st?.profile ?? null
+            } catch {}
+
+            if (!diskProfile?.profileDir) {
+              shouldRunInstall = false
+              abortedDueToAmbiguousDisk = true
+              stages.install = stageResult('failed', 'Interrupted during install and profile directory could not be inspected; refusing blind duplicate install.', { diskState: 'unknown' })
+              await executeSingleAttemptRecovery({
+                failureReason: 'Interrupted installation left disk state unverifiable (profile directory unavailable); refusing duplicate install.',
+                failedSpec: targetSpecCheck,
+                failedSha: targetShaCheck,
+                failedVersion: targetVerCheck,
+                extra: { diskState: 'unknown' },
+              })
+            } else {
+              const forbidFp = rp?.fingerprint && (!rp.sha || !targetShaCheck || rp.sha !== targetShaCheck)
+                ? rp.fingerprint
+                : null
+              const checkB = await verifyGatewayEvidence({
+                stateDir: manager.store?.stateDir ?? stateDir ?? null,
+                instanceId: existing.instanceId,
+                profile: diskProfile,
+                postStatus: null,
+                expectedSpec: targetSpecCheck,
+                expectedVersion: targetVerCheck,
+                expectedSha: targetShaCheck,
+                forbiddenFingerprint: forbidFp,
+              })
+              if (checkB.checks.installRecord.ok && checkB.checks.artifactIdentity.ok) {
+                // Disk ALREADY cleanly holds target B -> skip duplicate install and continue to restart + verification!
+                shouldRunInstall = false
+                checkpoint.installApplied = true
+                checkpoint.phase = 'installed'
+                checkpoint.installedSpec = targetSpecCheck ?? checkB.checks.artifactIdentity.recordedSpec
+                checkpoint.installedVersion = checkB.checks.artifactIdentity.installedVersion ?? targetVerCheck
+                checkpoint.installedSha = checkB.checks.artifactIdentity.installedSha ?? targetShaCheck
+                checkpoint.installedFingerprint = checkB.checks.artifactIdentity.fingerprint ?? null
+                installRes = { ok: true, reusedFromDiskVerification: true, result: { spec: checkpoint.installedSpec } }
+                stages.install = stageResult(
+                  'skipped',
+                  'Verified target artifact is already cleanly installed on disk after interruption (duplicate install skipped).',
+                  { action: pluginAction, spec: checkpoint.installedSpec, version: checkpoint.installedVersion, sha: checkpoint.installedSha, diskState: 'target_installed' },
+                )
+                await persistCheckpoint()
+              } else {
+                const checkA = rp?.spec
+                  ? await verifyGatewayEvidence({
+                    stateDir: manager.store?.stateDir ?? stateDir ?? null,
+                    instanceId: existing.instanceId,
+                    profile: diskProfile,
+                    postStatus: null,
+                    expectedSpec: rp.spec,
+                    expectedVersion: rp.version ?? null,
+                    expectedSha: rp.sha ?? null,
+                    expectedFingerprint: rp.fingerprint ?? null,
+                  })
+                  : null
+                if (checkA?.checks?.installRecord?.ok && checkA?.checks?.artifactIdentity?.ok) {
+                  // Disk is STILL cleanly intact A -> safe to install the pre-pinned targetSpec B!
+                  shouldRunInstall = true
+                } else {
+                  // Partial write, corrupt JSON, or unidentifiable artifact -> refuse duplicate install and enter recovery!
+                  shouldRunInstall = false
+                  abortedDueToAmbiguousDisk = true
+                  stages.install = stageResult(
+                    'failed',
+                    'Interrupted installation left disk in partial, corrupted, or unidentifiable state; refusing duplicate install.',
+                    { diskState: 'corrupt_or_unknown', checkTarget: checkB.checks, checkPrevious: checkA?.checks ?? null },
+                  )
+                  await executeSingleAttemptRecovery({
+                    failureReason: 'Interrupted installation left disk in partial or unidentifiable state; refusing duplicate install.',
+                    failedSpec: targetSpecCheck,
+                    failedSha: targetShaCheck,
+                    failedVersion: targetVerCheck,
+                    extra: { diskState: 'corrupt_or_unknown', checkTarget: checkB.checks, checkPrevious: checkA?.checks ?? null },
+                  })
+                }
+              }
+            }
           }
 
-          const appliedSpec = installRes?.result?.spec ?? existing.payload?.spec ?? null
-          const appliedVersion = installRes?.result?.artifact?.version ?? existing.payload?.version ?? null
-          const appliedSha = installRes?.result?.artifact?.sha ?? (appliedSpec ? parseGitHubSpec(appliedSpec)?.pinnedSha ?? null : null)
-          stages.install = stageResult(
-            installRes?.ok ? 'ok' : 'failed',
-            installRes?.message ?? (installRes?.ok ? `${pluginAction} applied` : `${pluginAction} failed`),
-            { action: pluginAction, spec: appliedSpec, version: appliedVersion, sha: appliedSha },
-          )
-          if (installRes?.ok && !dryRun) {
-            checkpoint.installApplied = true
-            checkpoint.phase = 'installed'
-            checkpoint.installedSpec = appliedSpec
-            checkpoint.installedVersion = appliedVersion
-            checkpoint.installedSha = appliedSha
-            await persistCheckpoint()
+          if (shouldRunInstall) {
+            const installSpecArg = checkpoint.targetSpec ?? existing.payload?.spec
+            try {
+              installRes = await manager.manageXiaoxingPlugin({
+                action: pluginAction,
+                packageName: '@xiaoxing/gateway',
+                spec: installSpecArg,
+                version: checkpoint.targetVersion ?? existing.payload?.version,
+                manifestPath: existing.payload?.manifestPath,
+                offlineDir: existing.payload?.offlineDir,
+                instanceId: existing.instanceId,
+                allowRefreshPinned: false,
+                dryRun,
+              })
+            } catch (installErr) {
+              installRes = { ok: false, code: installErr?.code ?? 'PLUGIN_INSTALL_THREW', message: safeErrorMessage(installErr) }
+            }
+
+            const appliedSpec = installRes?.result?.spec ?? installSpecArg ?? null
+            const appliedVersion = installRes?.result?.artifact?.version ?? checkpoint.targetVersion ?? existing.payload?.version ?? null
+            const appliedSha = installRes?.result?.artifact?.sha ?? (appliedSpec ? parseGitHubSpec(appliedSpec)?.pinnedSha?.toLowerCase() ?? null : null)
+            const appliedFingerprint = installRes?.result?.artifact?.fingerprint ?? null
+            stages.install = stageResult(
+              installRes?.ok ? 'ok' : 'failed',
+              installRes?.message ?? (installRes?.ok ? `${pluginAction} applied` : `${pluginAction} failed`),
+              { action: pluginAction, spec: appliedSpec, version: appliedVersion, sha: appliedSha },
+            )
+            if (installRes?.ok && !dryRun) {
+              checkpoint.installApplied = true
+              checkpoint.phase = 'installed'
+              checkpoint.installedSpec = appliedSpec
+              checkpoint.installedVersion = appliedVersion
+              checkpoint.installedSha = appliedSha
+              checkpoint.installedFingerprint = appliedFingerprint
+              await persistCheckpoint()
+            }
           }
         } else {
           // Crash re-entry after install already succeeded -> DO NOT reinstall B!
@@ -346,7 +683,9 @@ export async function executeOneShotTask(options) {
           )
         }
 
-        if (!installRes?.ok) {
+        if (abortedDueToAmbiguousDisk) {
+          // Already handled and settled via `executeSingleAttemptRecovery` above.
+        } else if (!installRes?.ok) {
           overallOk = false
           const txStatus = installRes?.transaction?.status
           verificationState = txStatus === 'rolled_back'
@@ -378,14 +717,23 @@ export async function executeOneShotTask(options) {
           checkpoint.phase = 'restarting'
           await persistCheckpoint()
 
-          const targetSpec = checkpoint.installedSpec ?? existing.payload?.spec ?? null
-          const targetVersion = existing.payload?.version ?? checkpoint.installedVersion ?? null
-          const targetSha = checkpoint.installedSha ?? (targetSpec ? parseGitHubSpec(targetSpec)?.pinnedSha ?? null : null)
+          const targetSpec = checkpoint.installedSpec ?? checkpoint.targetSpec ?? existing.payload?.spec ?? null
+          const targetVersion = existing.payload?.version ?? checkpoint.installedVersion ?? checkpoint.targetVersion ?? null
+          const targetSha = checkpoint.installedSha ?? checkpoint.targetSha ?? (targetSpec ? parseGitHubSpec(targetSpec)?.pinnedSha?.toLowerCase() ?? null : null)
+          const rp = checkpoint.recoveryPoint
+          const forbidFp = (
+            pluginAction === 'update'
+            && rp?.fingerprint
+            && rp?.sha
+            && targetSha
+            && rp.sha.toLowerCase() !== targetSha.toLowerCase()
+          ) ? rp.fingerprint : null
 
           const attempt = await runRestartAndVerify({
             expectedSpec: targetSpec,
             expectedVersion: targetVersion,
             expectedSha: targetSha,
+            forbiddenFingerprint: forbidFp,
           })
 
           if (attempt.restartOk && attempt.verifyOk) {
@@ -398,6 +746,7 @@ export async function executeOneShotTask(options) {
                 spec: targetSpec,
                 sha: targetSha,
                 version: attempt.verifyRes?.checks?.artifactIdentity?.installedVersion ?? targetVersion,
+                fingerprint: attempt.verifyRes?.checks?.artifactIdentity?.fingerprint ?? checkpoint.installedFingerprint ?? null,
                 status: 'verified',
               })
             }
@@ -418,156 +767,13 @@ export async function executeOneShotTask(options) {
               stages.restart = stageResult('ok', 'Instance restarted')
               stages.verify = stageResult('failed', attempt.reason, { checks: attempt.verifyRes?.checks ?? null })
             }
-
-            if (typeof manager.markPluginArtifactVerification === 'function' && (targetSpec || targetSha)) {
-              await manager.markPluginArtifactVerification(existing.instanceId, '@xiaoxing/gateway', {
-                spec: targetSpec,
-                sha: targetSha,
-                version: targetVersion,
-                status: 'failed',
-                reason: attempt.reason,
-              }).catch(() => {})
-            }
-
-            const rp = checkpoint.recoveryPoint
-            const failedKey = targetSha ? `sha:${String(targetSha).toLowerCase()}` : (targetSpec ? `spec:${targetSpec}` : null)
-            const rpKey = rp?.artifactKey ?? (rp?.sha ? `sha:${String(rp.sha).toLowerCase()}` : (rp?.spec ? `spec:${rp.spec}` : null))
-            const hasDistinctRecoveryPoint = Boolean(rp?.spec && (!failedKey || rpKey !== failedKey))
-
-            if (!hasDistinctRecoveryPoint) {
-              stages.recovery = stageResult('skipped', 'No verified prior gateway artifact recorded; manual intervention required.')
-              overallOk = false
-              verificationState = 'no_recovery_point'
-              outcome = 'no_recovery_point'
-              errorMessage = `Gateway ${pluginAction} failed (${attempt.reason}) and no verified recovery artifact exists; manual intervention required.`
-              resultExtra = {
-                action: pluginAction,
-                restartResult: attempt.restartRes,
-                postStatus: attempt.postStatus?.status ?? null,
-                verification: attempt.verifyRes,
-                recovery: { ok: false, reason: 'no_recovery_point' },
-              }
-            } else if (checkpoint.recoveryAttempts >= checkpoint.maxRecoveryAttempts) {
-              stages.recovery = stageResult('failed', `Automatic recovery limit (${checkpoint.maxRecoveryAttempts}) reached.`)
-              overallOk = false
-              verificationState = 'failed_recovery'
-              outcome = 'recovery_failed'
-              errorMessage = `Gateway ${pluginAction} failed (${attempt.reason}) and automatic recovery attempt limit was reached; scene preserved.`
-              resultExtra = {
-                action: pluginAction,
-                restartResult: attempt.restartRes,
-                verification: attempt.verifyRes,
-                recovery: { ok: false, artifact: rp, error: 'recovery_limit_reached' },
-              }
-            } else {
-              // Fixed single-attempt recovery to verified artifact A (no SHA refresh, no pre-start auto-update!)
-              checkpoint.recoveryAttempts += 1
-              checkpoint.phase = 'recovering'
-              await persistCheckpoint()
-
-              let rbInstallRes
-              try {
-                rbInstallRes = await manager.manageXiaoxingPlugin({
-                  action: 'rollback',
-                  packageName: '@xiaoxing/gateway',
-                  spec: rp.spec,
-                  instanceId: existing.instanceId,
-                  allowRefreshPinned: false,
-                  dryRun: false,
-                })
-              } catch (rbInstallErr) {
-                rbInstallRes = { ok: false, code: rbInstallErr?.code ?? 'ROLLBACK_INSTALL_THREW', message: safeErrorMessage(rbInstallErr) }
-              }
-
-              let recoveryOk = false
-              let recoveryError = null
-              let rbVerifyRes = null
-              let rbPostStatus = null
-
-              if (!rbInstallRes?.ok) {
-                recoveryError = `Failed to reinstall previous verified artifact (${rp.spec}): ${rbInstallRes?.message ?? 'unknown error'}`
-              } else if (checkpoint.previousRunningState?.wasRunning !== false || checkpoint.previousRunningState?.desiredState === 'running') {
-                const rbAttempt = await runRestartAndVerify({
-                  expectedSpec: rp.spec,
-                  expectedVersion: rp.version ?? null,
-                  expectedSha: rp.sha ?? null,
-                })
-                rbVerifyRes = rbAttempt.verifyRes
-                rbPostStatus = rbAttempt.postStatus
-                if (rbAttempt.restartOk && rbAttempt.verifyOk) {
-                  recoveryOk = true
-                  if (typeof manager.markPluginArtifactVerification === 'function') {
-                    await manager.markPluginArtifactVerification(existing.instanceId, '@xiaoxing/gateway', {
-                      spec: rp.spec,
-                      sha: rp.sha,
-                      version: rbAttempt.verifyRes?.checks?.artifactIdentity?.installedVersion ?? rp.version ?? null,
-                      status: 'verified',
-                    }).catch(() => {})
-                  }
-                } else {
-                  recoveryError = `Restored artifact (${rp.spec}) failed post-recovery verification: ${rbAttempt.reason}`
-                }
-              } else {
-                // Instance was originally stopped: verify disk installRecord & artifactIdentity without starting
-                if (typeof manager.stopInstance === 'function') {
-                  await manager.stopInstance(existing.instanceId, { dryRun: false, maintenance: true }).catch(() => {})
-                }
-                const diskStatus = await manager.getStatus(existing.instanceId, { ignoreTaskId: taskId }).catch(() => null)
-                const diskCheck = await verifyGatewayEvidence({
-                  stateDir: manager.store?.stateDir ?? stateDir ?? null,
-                  instanceId: existing.instanceId,
-                  profile: diskStatus?.profile ?? null,
-                  postStatus: diskStatus,
-                  expectedSpec: rp.spec,
-                  expectedVersion: rp.version ?? null,
-                  expectedSha: rp.sha ?? null,
-                })
-                rbVerifyRes = diskCheck
-                if (diskCheck.checks.installRecord.ok && diskCheck.checks.artifactIdentity.ok) {
-                  recoveryOk = true
-                  if (typeof manager.markPluginArtifactVerification === 'function') {
-                    await manager.markPluginArtifactVerification(existing.instanceId, '@xiaoxing/gateway', {
-                      spec: rp.spec,
-                      sha: rp.sha,
-                      version: diskCheck.checks.artifactIdentity.installedVersion ?? rp.version ?? null,
-                      status: 'verified',
-                    }).catch(() => {})
-                  }
-                } else {
-                  recoveryError = `Restored stopped artifact (${rp.spec}) failed on-disk identity verification.`
-                }
-              }
-
-              // CRITICAL (R2-01): Even when recovery to A succeeds, original update task MUST settle as failed!
-              overallOk = false
-              if (recoveryOk) {
-                verificationState = 'rolled_back'
-                outcome = 'rolled_back_recovered'
-                stages.recovery = stageResult(
-                  'ok',
-                  `Automatically restored and verified previous gateway artifact (${rp.sha ? rp.sha.slice(0, 8) : rp.spec}).`,
-                  { artifact: rp, verification: rbVerifyRes },
-                )
-                errorMessage = `Gateway ${pluginAction} failed (${attempt.reason}); automatically rolled back and verified previous artifact.`
-              } else {
-                verificationState = 'failed_recovery'
-                outcome = 'recovery_failed'
-                stages.recovery = stageResult('failed', recoveryError, { targetArtifact: rp, verification: rbVerifyRes })
-                errorMessage = `Gateway ${pluginAction} failed (${attempt.reason}) and automatic recovery to previous artifact also failed (${recoveryError}); scene preserved for manual inspection.`
-              }
-              resultExtra = {
-                action: pluginAction,
-                restartResult: attempt.restartRes,
-                postStatus: rbPostStatus?.status ?? attempt.postStatus?.status ?? null,
-                verification: attempt.verifyRes,
-                recovery: {
-                  ok: recoveryOk,
-                  artifact: rp,
-                  verification: rbVerifyRes,
-                  ...(recoveryOk ? {} : { error: recoveryError }),
-                },
-              }
-            }
+            await executeSingleAttemptRecovery({
+              failureReason: attempt.reason,
+              failedSpec: targetSpec,
+              failedSha: targetSha,
+              failedVersion: targetVersion,
+              attempt,
+            })
           }
         }
       }
