@@ -56,6 +56,7 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
 
     const recordedAddSpecs = []
     let runningPid = process.pid
+    let activeSpec = `https://github.com/xiaoxing-nya/xiaoxing-gateway-dsh/archive/${SHA_B}.tar.gz`
     const platform = createPlatformAdapter({
       platform: 'linux',
       arch: 'x64',
@@ -65,9 +66,23 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
           ? { pid, alive: true, executablePath: join(dir, 'dsh'), commandLine: `${join(dir, 'dsh')} --profile web` }
           : { pid, alive: false, executablePath: '', commandLine: '' }
       },
-      async startInstance() {
+      async startInstance(_inst, _instl, _prof, opts = {}) {
         runningPid = process.pid
-        return { ok: true, pid: runningPid, commandHint: '--profile web' }
+        await mkdir(join(stateDir, 'runtime'), { recursive: true })
+        await writeFile(join(stateDir, 'runtime', 'boot-receipt-web-main.json'), JSON.stringify({
+          schemaVersion: 1,
+          instanceId: 'web-main',
+          profile: 'web',
+          profileDir,
+          pid: runningPid,
+          bootedAt: new Date().toISOString(),
+          bootNonce: opts.bootNonce ?? null,
+          gatewayVersion: '0.1.0',
+          gatewaySpec: activeSpec,
+          gatewaySha: activeSpec.includes(SHA_A) ? SHA_A : SHA_B,
+          gatewayLoaded: true,
+        }) + '\n')
+        return { ok: true, pid: runningPid, bootNonce: opts.bootNonce ?? null, commandHint: '--profile web' }
       },
       async stopInstance() {
         runningPid = null
@@ -75,9 +90,16 @@ test('[#01] Gateway rollback preserves exact immutable SHA end-to-end and never 
       },
       async runDshPluginCli(_instl, prof, args) {
         recordedAddSpecs.push(args[1])
+        activeSpec = args[1]
+        const gwModDir = join(prof.profileDir, 'node_modules', '@xiaoxing', 'gateway')
+        await mkdir(gwModDir, { recursive: true })
         await writeFile(join(prof.profileDir, 'package.json'), JSON.stringify({
           name: 'dsh-profile-web',
           dependencies: { '@xiaoxing/gateway': args[1] },
+        }) + '\n')
+        await writeFile(join(gwModDir, 'package.json'), JSON.stringify({
+          name: '@xiaoxing/gateway',
+          version: '0.1.0',
         }) + '\n')
         return { ok: true, exitCode: 0, command: ['dsh', ...args] }
       },
@@ -474,6 +496,11 @@ test('[#09] Per-plugin artifact history enables spec-free rollback to prior dist
       instanceId: 'web-main',
     })
     assert.equal(r1.ok, true)
+    await mgr.markPluginArtifactVerification('web-main', '@xiaoxing/persona-manager', {
+      spec: `https://github.com/xiaoxing-nya/persona-manager/archive/${SHA_A}.tar.gz`,
+      sha: SHA_A,
+      status: 'verified',
+    })
 
     // Rollback with only 1 artifact in history must fail explicitly (not reinstall latest!)
     await assert.rejects(

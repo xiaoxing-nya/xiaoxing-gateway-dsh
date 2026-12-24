@@ -84,19 +84,23 @@ export function sanitizeValue(value, options = {}) {
     if (typeof node === 'object') {
       if (seen.has(node)) return '[CIRCULAR]'
       seen.add(node)
-      if (Array.isArray(node)) {
-        return node.map(item => walk(item, depth + 1))
-      }
-      const out = {}
-      for (const [key, val] of Object.entries(node)) {
-        if (SENSITIVE_KEY_PATTERN.test(key)) {
-          out[key] = val === undefined || val === null || val === '' ? val : '[REDACTED]'
-        } else {
-          const walked = walk(val, depth + 1)
-          if (walked !== undefined) out[key] = walked
+      try {
+        if (Array.isArray(node)) {
+          return node.map(item => walk(item, depth + 1))
         }
+        const out = {}
+        for (const [key, val] of Object.entries(node)) {
+          if (SENSITIVE_KEY_PATTERN.test(key)) {
+            out[key] = val === undefined || val === null || val === '' ? val : '[REDACTED]'
+          } else {
+            const walked = walk(val, depth + 1)
+            if (walked !== undefined) out[key] = walked
+          }
+        }
+        return out
+      } finally {
+        seen.delete(node)
       }
-      return out
     }
     return undefined
   }

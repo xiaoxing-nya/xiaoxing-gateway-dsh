@@ -14,8 +14,11 @@
  * @module @xiaoxing/gateway
  */
 
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
+import { readJsonSafe, writeJsonAtomic } from './deploy/core/fs-atomic.mjs'
+import { parseGitHubSpec } from './deploy/core/release.mjs'
 import { registerBuiltinGatewayCommands } from './lib/commands/builtin-commands.js'
 import { COMMANDS_CHANGED_EVENT, COMMANDS_READY_EVENT, COMMANDS_SERVICE_KEY, PROTOCOL_VERSION } from './lib/commands/protocol.js'
 import { XiaoxingCommandsService } from './lib/commands/registry.js'
@@ -198,6 +201,44 @@ export function apply(ctx, config = {}) {
         try {
           ctx.emit?.(COMMANDS_READY_EVENT, { protocolVersion: PROTOCOL_VERSION, service: commandsService })
         } catch {}
+        // One-shot startup readiness receipt tied to this boot, PID, instance, profile, and exact gateway artifact (zero daemon / zero heartbeat).
+        void (async () => {
+          try {
+            let instanceId = optionalString(process.env.XIAOXING_GATEWAY_INSTANCE_ID)
+            if (!instanceId) {
+              const inspected = await bridge.inspectCurrentInstance()
+              instanceId = inspected?.currentInstance?.id ?? undefined
+            }
+            if (!instanceId) return
+            const ownPkgPath = join(dirname(fileURLToPath(import.meta.url)), 'package.json')
+            const ownPkg = await readJsonSafe(ownPkgPath)
+            const gatewayVersion = ownPkg.exists && !ownPkg.error && typeof ownPkg.value?.version === 'string'
+              ? ownPkg.value.version
+              : null
+            const profPkg = await readJsonSafe(join(bridge.getProfileDir(), 'package.json'))
+            const deps = profPkg.exists && !profPkg.error && profPkg.value && typeof profPkg.value === 'object'
+              ? { ...(profPkg.value.optionalDependencies ?? {}), ...(profPkg.value.dependencies ?? {}) }
+              : {}
+            const gatewaySpec = typeof deps['@xiaoxing/gateway'] === 'string' ? deps['@xiaoxing/gateway'] : null
+            const gatewaySha = gatewaySpec ? (parseGitHubSpec(gatewaySpec)?.pinnedSha ?? null) : null
+            const receiptPath = join(stateDir, 'runtime', `boot-receipt-${instanceId}.json`)
+            await writeJsonAtomic(receiptPath, {
+              schemaVersion: 1,
+              instanceId,
+              profile,
+              profileDir: bridge.getProfileDir(),
+              pid: process.pid,
+              bootedAt: new Date().toISOString(),
+              bootNonce: optionalString(process.env.XIAOXING_GATEWAY_BOOT_NONCE) ?? null,
+              gatewayVersion,
+              gatewaySpec,
+              gatewaySha,
+              gatewayLoaded: true,
+            })
+          } catch (receiptErr) {
+            ctx.logger?.warn?.(`xiaoxing-gateway boot receipt write failed: ${safeErrorMessage(receiptErr)}`)
+          }
+        })()
       })
       .catch(error => {
         ctx.logger?.warn?.(`xiaoxing-gateway command initialization failed: ${safeErrorMessage(error)}`)

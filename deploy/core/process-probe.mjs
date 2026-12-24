@@ -128,16 +128,36 @@ export function verifyProcessOwnership(procInfo, { instance, installation, profi
   const expectedInstallDir = normalizePathText(installation?.installDir)
   const expectedProfile = String(profile?.name ?? '').toLowerCase()
   const expectedHint = normalizePathText(instance?.runtimeMeta?.lastCommandHint)
+  const expectedPort = instance?.mode === 'web' && Number.isInteger(instance?.launchConfig?.port) ? instance.launchConfig.port : null
+
+  if (expectedPort) {
+    const portMatch = /--port["']?(?:=|\s+)["']?(\d+)["']?/iu.exec(cmd)
+    if (portMatch && Number(portMatch[1]) !== expectedPort) {
+      return {
+        owned: false,
+        reason: `PID ${procInfo.pid} targets port ${portMatch[1]} instead of instance "${instance.id}" port ${expectedPort}.`,
+      }
+    }
+  }
+
+  const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const matchesProfileToken = expectedProfile
+    ? (
+      new RegExp(`--profile["']?(?:=|\\s+)["']?${escapeRegex(expectedProfile)}["']?(?:\\s|$)`, 'iu').test(combined)
+      || new RegExp(`/profiles/${escapeRegex(expectedProfile)}(?:/|\\s|"|'|$)`, 'iu').test(combined)
+    )
+    : true
+  const matchesProfileLoose = !expectedProfile || matchesProfileToken || combined.includes(expectedProfile)
 
   if (expectedExe && (exe === expectedExe || combined.includes(expectedExe))) {
     if (instance.mode === 'desktop') {
       return { owned: true, reason: 'Executable matches registered Desktop installation.' }
     }
-    if (!expectedProfile || combined.includes(expectedProfile)) {
+    if (matchesProfileToken || (!cmd.includes('--profile') && matchesProfileLoose)) {
       return { owned: true, reason: 'Executable and profile match registered Web instance.' }
     }
   }
-  if (instance.mode === 'web' && expectedInstallDir && combined.includes(expectedInstallDir) && (!expectedProfile || combined.includes(expectedProfile))) {
+  if (instance.mode === 'web' && expectedInstallDir && combined.includes(expectedInstallDir) && (matchesProfileToken || (!cmd.includes('--profile') && matchesProfileLoose))) {
     return { owned: true, reason: 'Process runs inside registered Web installation directory for this profile.' }
   }
   if (expectedHint && combined.includes(expectedHint)) {
@@ -146,7 +166,7 @@ export function verifyProcessOwnership(procInfo, { instance, installation, profi
   if (instance.mode === 'desktop' && (combined.includes('deepseek harness') || combined.includes('dsh-desktop'))) {
     return { owned: true, reason: 'Process matches DeepSeek Harness Desktop identity.' }
   }
-  if (instance.mode === 'web' && (combined.includes('@deepseek-ai/dsh') || combined.includes('dsh')) && expectedProfile && combined.includes(expectedProfile)) {
+  if (instance.mode === 'web' && (combined.includes('@deepseek-ai/dsh') || /(?:^|[\s/"'])dsh(?:\.cmd|\.exe|\.js)?(?:[\s"']|$)/iu.test(combined)) && expectedProfile && matchesProfileToken) {
     return { owned: true, reason: 'Process matches DSH Web CLI invocation for this profile.' }
   }
   return {

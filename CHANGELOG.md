@@ -20,4 +20,10 @@
   - 原生自启动、实际托管路由与多实例护栏（#04/#05/#10）：补齐 Windows Task Scheduler（含封装 `.cmd`）与 macOS `launchd` 注册/回读/注销、Windows Service 诚实 SCM 包装器与权限门禁、Linux `systemd` 禁用错误校验；启停重启统一经实际托管者（`systemd`/`launchd`/Windows Service/直接进程）路由并保持幂等；多实例互斥与升级前检查统一复用实时服务状态加 Profile 启动锁。
   - 严格健康探测、安全卸载边界、离线 CLI 与 Hermes 风格安全重启（#06/#07/#08/#11/P2）：HTTP 探活校验 `5xx`/异常 `4xx` 与 DSH 指纹，启动超时返回 `START_TIMEOUT` 且维护态保留底层就绪信号；分离 `instance detach` 与 `dsh uninstall`（拒绝删外部接入安装并保护用户数据）；补齐离线 `commands` 全套编辑与诚实的 `plugin enable/disable` 边界指引；基于 DSH Host `ctx.agents` + `agent/status` 实现零常驻“等待空闲后重启 / 立即重启 / 取消”，诊断附带绑定实例的 `nextCommand` 并在前端分离展示安装/启用/运行/健康/待生效状态。
 - 实现当前实例 Host Remote 服务（`xiaoxingGateway`，20 个方法）与 `设置 → 小星网关` Client 设置页（EN/ZH 双语、DSH 原生主题令牌、严格单实例与只读 DSH 版本边界）。
-- 完成 5 套 23 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 Windows 与 CNB Debian 13 Linux 空白环境中完成实机验收（详见 `docs/acceptance-matrix.md`）。
+- 完成第二轮复审可靠性专项整改（R2-01 至 R2-08，详见 `docs/acceptance-matrix.md`）：
+  - 网关自更新闭环自动恢复与结果统一（R2-01 / R2-08）：安装前持久化已验证旧制品 A、原运行状态与单次恢复上限；重启失败、抛异常、超时或运行证据校验失败时固定回退不可变 A（禁止刷新 SHA 与启动前自动更新）并复验 A，区分 `succeeded` / `rolled_back_recovered` / `recovery_failed` / `no_recovery_point` 且恢复成功仍判原更新失败；中断重进防重复安装与无限回退；统一 `task.result.ok === (task.status === 'succeeded')` 并修复 `redact.mjs` 同级引用误标 `[CIRCULAR]`，同步补齐前端 EN/ZH 结局标签。
+  - 4 柱严格运行证据校验（R2-02）：`index.js`、`platform.mjs`、`manager.mjs` 与 `runner.mjs` 分开验证安装记录、精确制品/版本/SHA、宿主健康与一次性启动回执 `boot-receipt-<instanceId>.json`（绑定 PID、时间戳、`bootNonce`、实例、Profile 与制品身份），缺证据绝不标 `verified_running` 并衔接自动恢复。
+  - 完整 CLI 升级事务与严格回退顺序（R2-03 / R2-07）：运行中实例确认（`--yes`）后维护停机（保留 `desiredState`）、升级、启动验证及失败自动回退；停止实例升级保持停止并持久化 `pendingVerification` 恢复点，首次 `start` 继续验证并在失败时自动回退；共享安装拒绝擅自停掉兄弟实例并完整列出受影响实例及原运行意愿；`transactions.mjs` 与 `manager.mjs` 严格按“停故障版本 → 恢复旧程序 → 恢复本次范围配置快照（不触碰用户数据）→ 按原状态启动 → 验证最终状态”顺序回退。
+  - 插件历史与宿主健康版本提交纪律（R2-04 / R2-05）：插件安装/待生效/已验证/失败状态分离，默认回退只选最近不同已验证制品且不再吞掉注册表写入错误；`setup`、升级与首次启动统一经 `_commitHealthyVersion` 仅在真实健康验证通过后晋升 `healthyVersions`。
+  - Windows 登录任务活体进程识别（R2-06）：新增基于 `Win32_Process` 与 `verifyProcessOwnership` 的活体进程发现（兼容 `.cmd` 带引号参数并跳过壳包装器与 Electron 子进程），覆盖重新登录、旧 PID 失效/被复用与启动器已退出场景，精准拦截重复启动/升级并防止误杀归属不明进程。
+- 完成 7 套 42 项隔离自动化测试与 `scripts/check-package.mjs` 静态包契约检查，并在 Windows 与 CNB Debian 13 Linux 空白环境中完成阶段实机验收（详见 `docs/acceptance-matrix.md`）。

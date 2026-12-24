@@ -14,6 +14,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { mkdir, open, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -21,6 +22,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { isPidAlive, pathExists, readJsonSafe } from './fs-atomic.mjs'
+import { verifyProcessOwnership } from './process-probe.mjs'
 import { fetchDesktopFeedRelease, fetchNpmDshDistTags, verifyArtifactChecksum } from './release.mjs'
 
 /**
@@ -1200,6 +1202,68 @@ export function createPlatformAdapter(overrides = {}) {
     },
 
     /**
+     * Discover a live owned DSH process for this instance when no valid recorded PID exists
+     * (e.g. Windows Task Scheduler login launch after re-login, wrapper `.cmd` exited, or stale/recycled PID).
+     * Strictly validates ownership via `verifyProcessOwnership` and skips our own CLI process & shell wrappers.
+     */
+    async discoverOwnedProcess(instance, installation, profile) {
+      if (typeof overrides.discoverOwnedProcess === 'function') {
+        return overrides.discoverOwnedProcess(instance, installation, profile)
+      }
+      if (platform !== 'win32') return null
+      const psScript = [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        "$rows = @(Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -and ($_.CommandLine -match 'dsh|deepseek|profile')) -or ($_.ExecutablePath -and ($_.ExecutablePath -match 'dsh|deepseek|node')) } | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; executablePath = [string]$_.ExecutablePath; commandLine = [string]$_.CommandLine } })",
+        'if ($rows.Count -gt 0) { $rows | ConvertTo-Json -Compress } else { "[]" }',
+      ].join('; ')
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
+      for (const shellExe of ['powershell.exe', 'pwsh']) {
+        try {
+          const res = execCmd(shellExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+            timeout: 4000,
+            windowsHide: true,
+          })
+          if (res.error || res.status !== 0) continue
+          const raw = String(res.stdout ?? '').trim()
+          if (!raw) return null
+          const parsed = JSON.parse(raw)
+          const rows = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : [])
+          const shellWrapperRe = /(?:^|[\\/])(?:cmd|powershell|pwsh|conhost|schtasks)\.exe$/iu
+          const matches = []
+          for (const row of rows) {
+            const pid = Number(row?.pid ?? row?.ProcessId)
+            if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue
+            const executablePath = typeof row?.executablePath === 'string'
+              ? row.executablePath
+              : (typeof row?.ExecutablePath === 'string' ? row.ExecutablePath : '')
+            const commandLine = typeof row?.commandLine === 'string'
+              ? row.commandLine
+              : (typeof row?.CommandLine === 'string' ? row.CommandLine : '')
+            // Skip Electron renderer/GPU/utility child helpers so Desktop resolves to the main host process.
+            if (instance?.mode === 'desktop' && /--type=/iu.test(commandLine)) continue
+            const ownership = verifyProcessOwnership(
+              { pid, executablePath, commandLine },
+              { instance, installation, profile },
+            )
+            if (!ownership.owned) continue
+            matches.push({
+              pid,
+              alive: true,
+              executablePath,
+              commandLine,
+              reason: ownership.reason,
+              isShellWrapper: shellWrapperRe.test(executablePath),
+            })
+          }
+          if (matches.length === 0) return null
+          matches.sort((a, b) => Number(a.isShellWrapper) - Number(b.isShellWrapper))
+          return matches[0]
+        } catch {}
+      }
+      return null
+    },
+
+    /**
      * Query OS service status across Linux systemd, macOS launchd, and Windows SCM / Task Scheduler
      * so lifecycle operations always know the ACTUAL supervising manager and live PID.
      */
@@ -1294,6 +1358,26 @@ export function createPlatformAdapter(overrides = {}) {
           }
         } catch {}
       }
+      if (platform === 'win32' && policy?.enabled && scope === 'login') {
+        const taskName = `\\XiaoxingBot\\${baseUnit}`
+        try {
+          const res = execCmd('schtasks', ['/Query', '/TN', taskName, '/FO', 'LIST'], { timeout: 4000 })
+          if (!res.error && res.status === 0) {
+            const out = String(res.stdout ?? '')
+            const statusMatch = /^\s*Status\s*:\s*(.+)$/imu.exec(out)
+            return {
+              known: false,
+              active: false,
+              failed: false,
+              pid: null,
+              loginTaskRegistered: true,
+              managerKind: 'windows-task-scheduler',
+              unitName: taskName,
+              state: statusMatch?.[1]?.trim() ?? 'Ready',
+            }
+          }
+        } catch {}
+      }
       return { known: false, active: false, failed: false, pid: null }
     },
 
@@ -1301,7 +1385,7 @@ export function createPlatformAdapter(overrides = {}) {
      * Start an instance via its ACTUAL OS supervisor when supervised (systemd, launchd, Windows Service),
      * or as a detached verified direct process otherwise.
      */
-    async startInstance(instance, installation, profile, { dryRun = false, logDir = null, stateDir = null, serviceStatus = null } = {}) {
+    async startInstance(instance, installation, profile, { dryRun = false, logDir = null, stateDir = null, serviceStatus = null, bootNonce = null } = {}) {
       const svc = serviceStatus ?? await this.queryServiceStatus(instance)
       if (svc?.known) {
         if (svc.managerKind === 'systemd-user' || svc.managerKind === 'systemd-system') {
@@ -1381,6 +1465,7 @@ export function createPlatformAdapter(overrides = {}) {
         const launchSpec = platform === 'win32'
           ? resolveWindowsDirectLaunch(exe, args, profile.dshHome)
           : { command: exe, args, shell: false, resolvedEntry: null }
+        const effectiveBootNonce = typeof bootNonce === 'string' && bootNonce.trim() ? bootNonce.trim() : randomUUID()
         const child = spawn(launchSpec.command, launchSpec.args, {
           detached: true,
           stdio: ['ignore', outFd, outFd],
@@ -1393,6 +1478,7 @@ export function createPlatformAdapter(overrides = {}) {
             DSH_PROFILE: profile.name,
             DSH_PROFILE_DIR: profile.profileDir,
             XIAOXING_GATEWAY_INSTANCE_ID: instance.id,
+            XIAOXING_GATEWAY_BOOT_NONCE: effectiveBootNonce,
             ...(stateDir ? { XIAOXING_GATEWAY_STATE_DIR: stateDir } : {}),
             ...(instance.launchConfig?.env && typeof instance.launchConfig.env === 'object' ? instance.launchConfig.env : {}),
           },
@@ -1414,6 +1500,7 @@ export function createPlatformAdapter(overrides = {}) {
           ok: true,
           managedBy: 'direct-process',
           pid,
+          bootNonce: effectiveBootNonce,
           logFile,
           command: [launchSpec.command, ...launchSpec.args],
           commandHint: `--profile ${profile.name}`,

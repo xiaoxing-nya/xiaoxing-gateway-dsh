@@ -172,7 +172,7 @@ export async function runTransaction(store, spec) {
         tx.error = pre.message ?? 'Pre-check failed'
         tx.finishedAt = new Date().toISOString()
         await recordStep('pre_check', 'failed', tx.error)
-        return { ok: false, transaction: tx, code: 'PRECHECK_FAILED', message: tx.error, details: pre.details }
+        return { ok: false, transaction: tx, code: pre.code ?? 'PRECHECK_FAILED', preCheck: pre, message: tx.error, details: pre.details }
       }
       await recordStep('pre_check', 'ok', pre.message ?? 'passed')
     }
@@ -250,9 +250,20 @@ export async function runTransaction(store, spec) {
       }
 
       try {
-        if (spec.onRollback) await spec.onRollback(tx)
+        // R2-07 strict rollback order:
+        // 1. Stop broken version & restore program artifact (onRollbackBeforeSnapshot or legacy onRollback)
+        // 2. Restore scoped config snapshot BEFORE restarting previous version (never touches user data!)
+        // 3. Restart restored previous version & verify health (onRollbackAfterSnapshot)
+        if (spec.onRollbackBeforeSnapshot) {
+          await spec.onRollbackBeforeSnapshot(tx)
+        } else if (spec.onRollback && !spec.onRollbackAfterSnapshot) {
+          await spec.onRollback(tx)
+        }
         if (tx.snapshotId) {
           await restoreScopedSnapshot(store, tx.snapshotId)
+        }
+        if (spec.onRollbackAfterSnapshot) {
+          await spec.onRollbackAfterSnapshot(tx)
         }
         tx.status = 'rolled_back'
         tx.finishedAt = new Date().toISOString()
